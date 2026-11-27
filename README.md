@@ -78,6 +78,26 @@ Verify liveness:
 Invoke-RestMethod http://127.0.0.1:8000/api/v1/health
 ```
 
+### Database Migrations & Development Seed
+
+Once `DATABASE_URL` is configured in `.env`, apply Alembic migrations from `apps/api`:
+
+```powershell
+Push-Location apps/api
+..\..\.venv\Scripts\alembic.exe upgrade head
+Pop-Location
+```
+
+Optional development-only sample data (creates a demo organization, 5 role accounts, and a draft project/job; refuses to run unless `APP_ENV=development`):
+
+```powershell
+Push-Location apps/api
+..\..\.venv\Scripts\python.exe -m app.db.seed
+Pop-Location
+```
+
+See [docs/DATABASE.md](docs/DATABASE.md) for the entity-relationship diagram, tenant isolation constraints, and migration commands.
+
 ### Development-Only Database Connection Check
 
 If PostgreSQL is running (for example via `docker compose -f infrastructure/docker/docker-compose.yml up -d postgres` and configuring `DATABASE_URL` in `.env`):

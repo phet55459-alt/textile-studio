@@ -1,8 +1,8 @@
 # Textile Studio — Build Status
 
 **Last Updated:** 2026-11-27  
-**Current Phase:** Phase 1 — Project Foundation and Developer Environment (Completed; ready for Phase 2)  
-**Overall Project State:** Runnable FastAPI + Next.js foundation with strict typing, lint/format, redacting logger, structured error envelope, dev DB check, and passing smoke tests.
+**Current Phase:** Phase 2 — Database Design, Migrations, and Domain Models (Completed)  
+**Overall Project State:** Core 19-table relational data model, centralized enums, Pydantic schemas, Alembic migrations (`0001`–`0002`), development-only seed CLI, and ERD documentation (`docs/DATABASE.md`) complete and verified.
 
 ---
 
@@ -10,17 +10,22 @@
 
 ### 1.1 Workspace Contents Observed
 - `documents/` — All 7 v1.0 specification documents (unchanged).
-- `docs/` — Phase tracking, architecture decisions, open questions, and traceability matrix.
-- `apps/api/` — FastAPI foundation (`app/main.py`, `app/core/config.py`, `app/core/logging.py`, `app/core/errors.py`, `app/db/session.py`, `app/db/check.py`, `app/api/routes/health.py`, `tests/`).
-- `apps/web/` — Next.js 15 + React 19 + TypeScript (strict) + Tailwind CSS foundation (`app/`, `components/health-status-card.tsx`, `lib/env.ts`, `services/api-client.ts`, `types/api.ts`, `tests/`).
-- `infrastructure/docker/docker-compose.yml` — Optional PostgreSQL 16 + Redis 7 services for local dev.
+- `docs/` — Phase tracking (`BUILD_STATUS.md`), architecture decisions (`DECISIONS.md`), open questions (`OPEN_QUESTIONS.md`), traceability (`REQUIREMENTS_TRACEABILITY.md`), and ERD/schema documentation (`DATABASE.md`).
+- `apps/api/` — FastAPI modular monolith with:
+  - `app/core/`: `config.py`, `enums.py`, `logging.py`, `errors.py`
+  - `app/db/`: `base.py`, `session.py`, `check.py`, `seed.py`
+  - `app/models/`: `identity.py`, `workspace.py`, `processing.py`, `separation.py`, `quality.py`, `audit.py`
+  - `app/schemas/`: `common.py`, `identity.py`, `workspace.py`, `processing.py`, `separation.py`, `quality.py`, `audit.py`
+  - `alembic/` & `alembic.ini`: migrations `20261127_0001_initial_schema.py` and `20261127_0002_seed_role_catalog.py`
+  - `tests/`: `test_health.py`, `test_errors_and_logging.py`, `test_models_and_constraints.py`, `test_schemas.py`, `test_migrations.py`
+- `apps/web/` — Next.js 15 + React 19 + TypeScript (strict) + Tailwind CSS foundation.
+- `infrastructure/docker/docker-compose.yml` — Optional PostgreSQL 16 + Redis 7 services.
 - `.env.example`, `.gitignore`, `README.md`.
 
 ### 1.2 Remaining Infrastructure Deferred to Later Phases
-- Alembic migrations & ORM models (Phase 2 when User/Org/Membership entities are introduced).
-- `apps/workers/` and `engines/` modules (Phases 3–7 per roadmap).
-- Private storage adapters (`local` / `s3`) implementation (Phase 3 artwork intake).
-- Active local PostgreSQL / Redis instance (optional in Phase 1; required for Phase 2 migrations/runtime).
+- Auth routes, session/CSRF & RBAC middleware/dependencies (Auth phase).
+- `apps/workers/` and `engines/` modules, plus private storage adapters (`local` / `s3`) (Upload / Processing phases).
+- Live PostgreSQL `.env` configuration (`DATABASE_URL` not yet set; `postgresql-x64-18` service is running locally).
 
 ### 1.3 Local Toolchain Observed
 | Tool | Observed Status | Notes |
@@ -39,8 +44,9 @@
 |---|---|---|---|---|
 | **R0** | Customer Discovery (`TS-001`–`TS-004`) | Workflow mapping, 5–10 customer artwork fixtures, downstream export contract, baseline metrics | Customer stakeholder access | Pending (External; gates production parameters, not core mask engine) |
 | **0** | Repository Audit & Planning | Inspect repo/docs, map requirements, document conflicts, decisions, risks & plan | Documents in `documents/` | **Complete** |
-| **1** | Foundation & Infrastructure (`TS-010`) | Git init, monorepo layout, `.env.example`, `README.md`, FastAPI foundation (`/api/v1/health`, dev DB check, structured errors, secret-redacting logging), Next.js + TS strict + Tailwind shell, lint/typecheck/smoke tests | Phase 0 sign-off | **Complete** |
-| **2** | Auth, Multi-Tenancy, RBAC & Audit (`TS-011`–`TS-013`, `TS-090`, `TS-092`) | Alembic + PostgreSQL schema, session/auth, user profile & org membership, org switcher, 5-role backend RBAC, immutable audit log, cross-tenant isolation tests | Phase 1; resolve `OQ-AUTH-01..03`, local Postgres (`OQ-ENV-01`) | Pending |
+| **1** | Foundation & Infrastructure (`TS-010`) | Git init, monorepo layout, `.env.example`, `README.md`, FastAPI foundation, Next.js + TS strict + Tailwind shell, lint/typecheck/smoke tests | Phase 0 sign-off | **Complete** |
+| **2** | Database Design, Migrations & Domain Models | 19 SQLAlchemy 2.x ORM models, composite tenant FKs, centralized enums, Pydantic schemas, Alembic `0001`–`0002`, `docs/DATABASE.md`, dev-only seed CLI, DB/migration/schema tests | Phase 1 | **Complete** |
+| **Next** | Auth, Multi-Tenancy, RBAC & Audit (`TS-011`–`TS-013`, `TS-090`, `TS-092`) | Session/auth, user profile & org membership, org switcher, 5-role backend RBAC enforcement, immutable audit service, cross-tenant API isolation tests | Phase 2; resolve `OQ-AUTH-01..03` & `.env` `DATABASE_URL` | Pending |
 | **3** | Projects, Jobs & Artwork Intake (`TS-014`, `TS-020`–`TS-023`, `TS-091`) | Dashboard, project/job CRUD & reopening, PNG/JPEG magic-byte upload validation, SHA-256 checksum, immutable source storage, metadata extraction | Phase 2 | Pending |
 | **4** | Async Pipeline, Colour Analysis & Palettes (`TS-030`–`TS-035`, `TS-100`, `TS-101`) | `ProcessingRun` async lifecycle, exact colour extraction, explicit palette quantization/reduction, locked colours, coverage stats, palette review/merge/rename | Phase 3; resolve `ADR-008` | Pending |
 | **5** | Separation Generation & Previews (`TS-040`–`TS-043`) | Aligned per-colour mask/plate generation, shared canvas invariants, composite preview reconstruction, isolated plate preview, 3-column workspace shell | Phase 4 | Pending |
@@ -52,17 +58,16 @@
 
 ---
 
-## 3. Active Blockers Before Phase 2
+## 3. Active Blockers Before Next Phase
 
-1. **PostgreSQL Runtime (`OQ-ENV-01`):** `docker` and `psql` are not installed on this machine (`python -m app.db.check` reports `not_configured` until `DATABASE_URL` points to a running Postgres instance). Required before Phase 2 Alembic migrations and DB integration tests.
+1. **Database Connection String (`.env` `DATABASE_URL`):** Windows service `postgresql-x64-18` is running, but `.env` / `DATABASE_URL` is not configured yet. Set `DATABASE_URL` in `.env` and run `alembic upgrade head` against PostgreSQL before testing live Postgres API workflows.
 2. **Auth & Tenancy Decisions (`OQ-AUTH-01..03`):** Confirm password/cookie+CSRF vs external IdP, invite-only vs self-registration, multi-org switcher scope in R1, and exact permission matrix / self-approval policy.
 
 ---
 
 ## 4. Test & Verification Status
 
-- **Backend Lint & Type-Check:** `ruff check .` (0 issues), `ruff format --check .` (15 files formatted), `mypy app` (0 issues in 12 files) — **Passing**.
-- **Backend Tests (`pytest`):** 9 passed (health endpoint, request ID propagation, dev-only DB health gating & DSN secret masking, structured 404/422/500 envelopes, log secret/artwork redaction) — **Passing**.
-- **Frontend Lint, Format, Type-Check & Build:** `npm run format:check`, `npm run lint`, `npm run typecheck` (`tsc --noEmit`), and `npm run build` (`next build`) — **Passing**.
-- **Frontend Smoke Tests (`vitest`):** 3 passed (`HomePage` + `HealthStatusCard` connected & error states, `ApiClientError` structured error parsing) — **Passing**.
-- **Live Startup Verification:** Started `uvicorn` (`127.0.0.1:8000`) and `next start` (`127.0.0.1:3000`); verified `GET /api/v1/health` returned `ok` and `GET /` & `GET /dashboard` returned HTTP `200` — **Passing**.
+- **Backend Lint & Type-Check:** `ruff check .` (0 issues), `ruff format --check .` (39 files formatted), `mypy app` (0 issues in 30 source files) — **Passing**.
+- **Backend Tests (`pytest`):** **20 passed** (Phase 1 health/errors/logging: 9; Phase 2 models/constraints/tenant-FK/dev-seed: 5; Pydantic schema validation: 5; Alembic `0001`–`0002` upgrade/downgrade/parity on clean SQLite DB: 1) — **Passing**.
+- **Frontend Lint, Format, Type-Check & Build:** `npm run format:check`, `npm run lint`, `npm run typecheck` (`tsc --noEmit`), and `npm run build` (`next build`) — **Passing (from Phase 1; unchanged in Phase 2)**.
+- **Frontend Smoke Tests (`vitest`):** 3 passed (from Phase 1; unchanged in Phase 2) — **Passing**.

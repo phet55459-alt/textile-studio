@@ -1,12 +1,12 @@
 # Textile Studio — Requirements Traceability Matrix
 
-**Baseline Date:** 2026-11-27 (Updated after Phase 1)  
+**Baseline Date:** 2026-11-27 (Updated after Phase 2)  
 **Source Documents Mapped:**
 - `documents/Textile_Studio_SRS_v1.0.md` (`FR-*`, `NFR-*`)
 - `documents/Textile_Studio_Feature_Ticket_List_v1.0.md` (`TS-001`–`TS-124`)
 - `documents/Textile_Studio_Security_and_Access_Control_v1.0.md` (`SEC-*` / `§15`)
 
-**Current Implementation Status:** Phase 1 (`TS-010`, `NFR-SEC-004`, `NFR-MAINT-001/003/004`) **Implemented & Verified**; Phases 2–10 remain `Not Started`.
+**Current Implementation Status:** Phase 1 (`TS-010`, `NFR-SEC-004`, `NFR-MAINT-*`) and Phase 2 (Database schema, Alembic migrations `0001`–`0002`, domain ORM models, tenant composite FKs, and Pydantic schemas) **Implemented & Verified**; API/UI feature workflows remain `Not Started` pending subsequent phases.
 
 ---
 
