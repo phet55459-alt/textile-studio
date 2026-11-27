@@ -1,0 +1,33 @@
+# Optional local development services (PostgreSQL + Redis)
+# Run from repo root: docker compose -f infrastructure/docker/docker-compose.yml up -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: textile-studio-postgres
+    environment:
+      POSTGRES_USER: textile_studio
+      POSTGRES_PASSWORD: textile_studio_dev_password
+      POSTGRES_DB: textile_studio
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U textile_studio -d textile_studio"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: textile-studio-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  postgres_data:

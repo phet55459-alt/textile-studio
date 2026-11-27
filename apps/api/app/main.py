@@ -1,0 +1,65 @@
+"""FastAPI application entrypoint for Textile Studio."""
+
+import logging
+import uuid
+from collections.abc import Awaitable, Callable
+
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.routes.health import router as health_router
+from app.core.config import Settings, get_settings
+from app.core.errors import register_exception_handlers
+from app.core.logging import configure_logging, request_id_ctx
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings_override: Settings | None = None) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    settings = settings_override or get_settings()
+    configure_logging(level=settings.log_level, log_format=settings.log_format)
+
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        docs_url="/docs" if settings.app_env == "development" else None,
+        redoc_url=None,
+        openapi_url=f"{settings.api_v1_prefix}/openapi.json"
+        if settings.app_env == "development"
+        else None,
+    )
+
+    if settings_override is not None:
+        app.dependency_overrides[get_settings] = lambda: settings_override
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
+    )
+
+    @app.middleware("http")
+    async def attach_request_id(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        token = request_id_ctx.set(req_id)
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = req_id
+            return response
+        finally:
+            request_id_ctx.reset(token)
+
+    register_exception_handlers(app)
+    app.include_router(health_router, prefix=settings.api_v1_prefix)
+
+    logger.info("Initialized %s in %s mode", settings.app_name, settings.app_env)
+    return app
+
+
+app = create_app()

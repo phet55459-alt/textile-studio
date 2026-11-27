@@ -1,0 +1,169 @@
+# Textile Studio
+
+B2B textile artwork preparation and prepress workspace.
+
+> **Current Stage:** Phase 1 — Project Foundation & Developer Environment  
+> See [docs/BUILD_STATUS.md](docs/BUILD_STATUS.md) for active progress and [docs/REQUIREMENTS_TRACEABILITY.md](docs/REQUIREMENTS_TRACEABILITY.md) for feature coverage.
+
+---
+
+## Repository Layout
+
+```text
+textile-studio/
+├── apps/
+│   ├── api/                 # FastAPI modular monolith backend
+│   └── web/                 # Next.js (App Router) + React + TypeScript + Tailwind CSS
+├── infrastructure/docker/   # Optional local PostgreSQL + Redis compose setup
+├── documents/               # Source specification documents (v1.0)
+├── docs/                    # Living status, architecture decisions, open questions, traceability
+├── .env.example             # Environment variable template (placeholders only)
+└── README.md
+```
+
+---
+
+## Prerequisites
+
+- **Python:** `3.12+` (verified on `3.12.6`)
+- **Node.js & npm:** `Node 22+` / `npm 10+` (verified on `v22.17.0` / `10.9.2`)
+- **Git:** `2.47+`
+- **Optional (for database check):** PostgreSQL `16+` (either native Windows/macOS/Linux Postgres or Docker Desktop)
+
+---
+
+## 1. Environment Setup
+
+Copy the template environment file at the repository root:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Inspect `.env` and fill in local values as needed. Never commit `.env` or real secrets.
+
+---
+
+## 2. Backend Setup (`apps/api`)
+
+Create a virtual environment at the repository root and install API dependencies (including lint, type-check, and test tools):
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install -e "apps/api[dev]"
+```
+
+On macOS/Linux:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -e "apps/api[dev]"
+```
+
+### Run the Backend API
+
+From `apps/api`:
+
+```powershell
+Push-Location apps/api
+..\..\.venv\Scripts\uvicorn.exe app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Verify liveness:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/health
+```
+
+### Development-Only Database Connection Check
+
+If PostgreSQL is running (for example via `docker compose -f infrastructure/docker/docker-compose.yml up -d postgres` and configuring `DATABASE_URL` in `.env`):
+
+- **CLI check** (from `apps/api`):
+  ```powershell
+  ..\..\.venv\Scripts\python.exe -m app.db.check
+  ```
+- **HTTP check** (enabled only when `APP_ENV=development`):
+  ```powershell
+  Invoke-RestMethod http://127.0.0.1:8000/api/v1/health/db
+  ```
+
+---
+
+## 3. Frontend Setup (`apps/web`)
+
+Install Node dependencies:
+
+```powershell
+Push-Location apps/web
+npm install
+Pop-Location
+```
+
+### Run the Frontend Dev Server
+
+```powershell
+Push-Location apps/web
+npm run dev
+```
+
+Open `http://localhost:3000` in your browser. The Overview page queries `NEXT_PUBLIC_API_BASE_URL` (default `http://localhost:8000/api/v1/health`) and displays backend connectivity status.
+
+---
+
+## 4. Verification Commands (Lint, Format, Type-Check, Tests)
+
+### Backend (`apps/api`)
+
+```powershell
+Push-Location apps/api
+..\..\.venv\Scripts\ruff.exe check .
+..\..\.venv\Scripts\ruff.exe format --check .
+..\..\.venv\Scripts\mypy.exe app
+..\..\.venv\Scripts\pytest.exe
+Pop-Location
+```
+
+Auto-format Python code with:
+
+```powershell
+.venv\Scripts\ruff.exe format apps/api
+```
+
+### Frontend (`apps/web`)
+
+```powershell
+Push-Location apps/web
+npm run lint
+npm run format:check
+npm run typecheck
+npm run test
+npm run build
+Pop-Location
+```
+
+Auto-format frontend code with:
+
+```powershell
+Push-Location apps/web; npm run format; Pop-Location
+```
+
+---
+
+## 5. Troubleshooting
+
+- **Backend unreachable in browser (`NETWORK_ERROR`):**
+  1. Ensure Uvicorn is running on `http://127.0.0.1:8000`.
+  2. Confirm `CORS_ORIGINS` in `.env` includes `http://localhost:3000` (and `http://127.0.0.1:3000` if opened via loopback IP).
+  3. Confirm `NEXT_PUBLIC_API_BASE_URL` matches the backend host and port.
+- **Database check returns `DATABASE_UNAVAILABLE` (`not_configured` or `unreachable`):**
+  1. Verify `DATABASE_URL` in `.env` uses the SQLAlchemy + psycopg format: `postgresql+psycopg://<user>:<password>@localhost:5432/<db>`.
+  2. Verify PostgreSQL is running and accepting connections on port `5432`.
+  3. Outside `APP_ENV=development`, `/api/v1/health/db` intentionally returns `404`.
+- **Windows PowerShell script execution error:**
+  - If activating `.venv\Scripts\Activate.ps1` is blocked, invoke tools directly via `.venv\Scripts\python.exe`, `.venv\Scripts\pytest.exe`, etc. (as shown above).
+- **OneDrive sync locks / slow `node_modules`:**
+  - Exclude `.venv/`, `apps/web/node_modules/`, and `apps/web/.next/` from OneDrive syncing or pause sync during large installs if file-lock errors occur.
