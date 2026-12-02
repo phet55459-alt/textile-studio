@@ -2,21 +2,433 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  /* Color palette — Restrained B2B Textile Prepress Studio */
+  --ts-bg-canvas: #f4f6f9;
+  --ts-bg-surface: #ffffff;
+  --ts-bg-subtle: #f8fafc;
+  --ts-bg-elevated: #ffffff;
+
+  --ts-text-ink: #0f172a;
+  --ts-text-secondary: #334155;
+  --ts-text-muted: #475569;
+
+  --ts-accent: #18366f;
+  --ts-accent-hover: #122854;
+  --ts-accent-soft: #eef3fb;
+  --ts-accent-border: #bfd0ee;
+
+  --ts-border: #cbd5e1;
+  --ts-border-subtle: #e2e8f0;
+  --ts-border-strong: #94a3b8;
+
+  /* Semantic status palette (paired with text/icons, WCAG AA contrast) */
+  --ts-success-bg: #ecfdf5;
+  --ts-success-border: #a7f3d0;
+  --ts-success-text: #065f46;
+
+  --ts-warning-bg: #fffbeb;
+  --ts-warning-border: #fde68a;
+  --ts-warning-text: #92400e;
+
+  --ts-danger-bg: #fff1f2;
+  --ts-danger-border: #fecdd3;
+  --ts-danger-text: #9f1239;
+  --ts-danger-solid: #be123c;
+
+  --ts-info-bg: #eff6ff;
+  --ts-info-border: #bfdbfe;
+  --ts-info-text: #1e40af;
+
+  /* Spacing, radii & elevation tokens */
+  --ts-radius-sm: 0.25rem;
+  --ts-radius-md: 0.375rem;
+  --ts-radius-lg: 0.5rem;
+  --ts-shadow-panel: 0 1px 2px 0 rgb(15 23 42 / 0.05);
+  --ts-shadow-overlay: 0 12px 28px -6px rgb(15 23 42 / 0.16), 0 4px 10px -4px rgb(15 23 42 / 0.08);
+  --ts-sidebar-width: 15rem;
+  --ts-sidebar-collapsed-width: 4.25rem;
+  --ts-topbar-height: 3.5rem;
+}
+
 @layer base {
   html,
   body {
-    @apply bg-canvas text-ink antialiased;
+    background-color: var(--ts-bg-canvas);
+    color: var(--ts-text-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   :focus-visible {
-    @apply outline-2 outline-offset-2 outline-accent;
+    outline: 2px solid var(--ts-accent);
+    outline-offset: 2px;
+  }
+
+  /* Prevent underlying document scroll chaining while modal dialogs are open */
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: rgb(15 23 42 / 0.5);
   }
 }
 
+/* Visually hidden helper keeping focusable elements visible when focused */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Single-line text overflow preserving full accessible DOM string */
+.ts-truncate {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+}
+
+/* Filename truncation keeping extension always readable */
+.ts-filename {
+  display: flex;
+  min-inline-size: 0;
+  white-space: nowrap;
+}
+
+.ts-filename > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+}
+
+/* Scrollable accessible table container */
+.ts-table-region {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+}
+
+/* Native Popover API fallback & visibility rules */
+[popover]:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+@supports not selector(:popover-open) {
+  [popover]:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+/* Viewport-aware anchor positioning gated cleanly behind @supports */
+@supports (position-area: block-end) {
+  [popover].ts-anchored-menu {
+    inset: auto;
+    margin: 0;
+    margin-block-start: 0.375rem;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks:
+      flip-inline,
+      flip-block,
+      flip-block flip-inline;
+  }
+
+  [popover].ts-anchored-tooltip {
+    inset: auto;
+    margin: 0;
+    margin-block-end: 0.375rem;
+    position-area: block-start;
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [popover].ts-anchored-menu,
+  [popover].ts-anchored-tooltip {
+    transition:
+      opacity 0.12s ease,
+      display 0.12s ease,
+      overlay 0.12s ease;
+    transition-behavior: allow-discrete;
+  }
+
+  dialog.ts-dialog[open] {
+    opacity: 1;
+    transition:
+      opacity 0.14s ease,
+      display 0.14s ease,
+      overlay 0.14s ease;
+    transition-behavior: allow-discrete;
+  }
+
+  @starting-style {
+    dialog.ts-dialog[open] {
+      opacity: 0;
+    }
+  }
+}
+
+/* Tab underline using pseudo-element border so Forced Colors Mode preserves it */
+[role="tab"] {
+  position: relative;
+}
+
+[role="tab"][aria-selected="true"]::after,
+[aria-current="page"].ts-subnav-link::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0 0;
+  border-block-end: 2px solid var(--ts-accent);
+}
+
+/* Progressive branded select styling where supported */
+@supports (appearance: base-select) {
+  select.ts-select,
+  select.ts-select::picker(select) {
+    appearance: base-select;
+  }
+
+  select.ts-select::picker(select) {
+    background-color: var(--ts-bg-surface);
+    border: 1px solid var(--ts-border);
+    border-radius: var(--ts-radius-md);
+    box-shadow: var(--ts-shadow-overlay);
+    padding: 0.25rem;
+  }
+
+  select.ts-select option {
+    padding: 0.375rem 0.5rem;
+    border-radius: var(--ts-radius-sm);
+  }
+}
+
+/* Transparency checkerboard surface for PNG alpha inspection */
+.ts-checkerboard {
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #e2e8f0 25%, transparent 25%),
+    linear-gradient(-45deg, #e2e8f0 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e2e8f0 75%),
+    linear-gradient(-45deg, transparent 75%, #e2e8f0 75%);
+  background-size: 16px 16px;
+  background-position:
+    0 0,
+    0 8px,
+    8px -8px,
+    -8px 0;
+}
+
+/* Native accessible upload progress bar with separated browser pseudo-elements */
+progress.ts-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  --progress-bar-radius: 999px;
+  --progress-bar-indeterminate-size: 30%;
+  --progress-bar-indeterminate-animation-duration: 1.5s;
+  width: 100%;
+  height: 0.5rem;
+  border-radius: var(--progress-bar-radius);
+  background: var(--ts-border-subtle);
+  box-shadow: inset 0 1px 2px rgb(15 23 42 / 0.08);
+}
+
+progress.ts-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.ts-progress::-webkit-progress-value {
+  background: var(--ts-accent);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.ts-progress::-moz-progress-bar {
+  background: var(--ts-accent);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.ts-progress:indeterminate {
+  --progress-bar-animation: progress-bar-indeterminate
+    var(--progress-bar-indeterminate-animation-duration) infinite linear;
+}
+
+@keyframes progress-bar-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+/* Essential swatch surface: preserve literal pigment preview in Forced Colors Mode */
+.ts-colour-swatch {
+  forced-color-adjust: none;
+}
+
+/* Native accessible checkboxes and range slider following Modern Web Guidance */
+input[type="checkbox"].ts-checkbox {
+  accent-color: var(--ts-accent);
+}
+
+input[type="range"].ts-range {
+  --slider-track-size: 0.5rem;
+  --slider-thumb-size: 1.25rem;
+  --slider-track-radius: 999px;
+  --slider-thumb-radius: 50%;
+  --slider-track-color: var(--ts-border);
+  --slider-fill-color: var(--ts-accent);
+  --slider-thumb-color: var(--ts-accent);
+  --slider-direction: to right;
+  --slider-progress: calc(
+    (var(--control-value, 12) - var(--attr-min, 2)) /
+      max(1, (var(--attr-max, 64) - var(--attr-min, 2))) * 100%
+  );
+  appearance: none;
+  inline-size: 100%;
+  block-size: 2.75rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].ts-range:dir(rtl) {
+  --slider-direction: to left;
+}
+
+input[type="range"].ts-range::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: linear-gradient(
+    var(--slider-direction),
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+input[type="range"].ts-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border: 2px solid var(--ts-bg-surface);
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.25);
+}
+
+input[type="range"].ts-range::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-track-color);
+}
+
+input[type="range"].ts-range::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-fill-color);
+}
+
+input[type="range"].ts-range::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 2px solid var(--ts-bg-surface);
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+}
+
+input[type="range"].ts-range:focus-visible {
+  outline: 2px solid var(--slider-fill-color);
+  outline-offset: 2px;
+}
+
+/* Preserve exact colour fidelity for pigment swatches in Windows Forced Colors Mode */
+.ts-colour-swatch {
+  forced-color-adjust: none;
+}
+
+/* Transparent plate checkerboard surface */
+.ts-checkerboard {
+  background-color: #f4f2ec;
+  background-image:
+    linear-gradient(45deg, rgb(148 163 184 / 0.16) 25%, transparent 25%),
+    linear-gradient(-45deg, rgb(148 163 184 / 0.16) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgb(148 163 184 / 0.16) 75%),
+    linear-gradient(-45deg, transparent 75%, rgb(148 163 184 / 0.16) 75%);
+  background-size: 16px 16px;
+  background-position:
+    0 0,
+    0 8px,
+    8px -8px,
+    -8px 0;
+}
+
+/* Accessible single-row scrollable tablist with non-shifting active border underline */
+.ts-inspector-tablist {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+  overflow-x: auto;
+  scrollbar-gutter: stable;
+  border-bottom: 1px solid var(--ts-border-subtle);
+}
+
+.ts-inspector-tab {
+  position: relative;
+  flex: none;
+  min-block-size: 44px;
+  padding-inline: 0.75rem;
+  border-radius: 0.25rem 0.25rem 0 0;
+  color: var(--ts-text-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ts-inspector-tab[aria-selected="true"] {
+  color: var(--ts-accent);
+  background-color: var(--ts-accent-soft);
+}
+
+.ts-inspector-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid var(--ts-accent);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  progress.ts-progress {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+
+  *:not(progress.ts-progress):not(progress.ts-progress *),
+  *:not(progress.ts-progress)::before,
+  *:not(progress.ts-progress)::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

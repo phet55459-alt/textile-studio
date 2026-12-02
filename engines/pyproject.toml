@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "textile-studio-engines"
+version = "0.1.0"
+description = "Pure deterministic image inspection, colour analysis, and separation engines"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0.0,<3.0.0",
+    "pillow>=10.4.0,<12.0.0",
+    "pyvips[binary]>=3.0.0,<4.0.0",
+    "colour-science>=0.4.7,<1.0.0",
+    "coloraide>=4.0.0,<10.0.0",
+    "webcolors>=24.8.0,<27.0.0",
+    "scikit-image>=0.24.0,<1.0.0",
+    "opencv-python-headless>=4.10.0,<6.0.0",
+    "scipy>=1.14.0,<2.0.0",
+    "vtracer>=0.6.15,<1.0.0",
+]
+
+[tool.setuptools]
+packages = ["engines", "engines.palette", "engines.separation"]
+
+[tool.setuptools.package-dir]
+engines = "."

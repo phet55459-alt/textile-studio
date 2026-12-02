@@ -7,7 +7,14 @@ from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.routes.artwork import router as artwork_router
+from app.api.routes.auth import router as auth_router
 from app.api.routes.health import router as health_router
+from app.api.routes.invitations import router as invitations_router
+from app.api.routes.organizations import router as organizations_router
+from app.api.routes.palette import router as palette_router
+from app.api.routes.projects import router as projects_router
+from app.api.routes.separations import router as separations_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, request_id_ctx
@@ -38,7 +45,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
+        allow_headers=[
+            "Content-Type",
+            "Authorization",
+            "X-Request-ID",
+            "X-CSRF-Token",
+            "X-Organization-ID",
+        ],
     )
 
     @app.middleware("http")
@@ -57,6 +70,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(app)
     app.include_router(health_router, prefix=settings.api_v1_prefix)
+    app.include_router(auth_router, prefix=settings.api_v1_prefix)
+    app.include_router(organizations_router, prefix=settings.api_v1_prefix)
+    app.include_router(invitations_router, prefix=settings.api_v1_prefix)
+    app.include_router(projects_router, prefix=settings.api_v1_prefix)
+    app.include_router(artwork_router, prefix=settings.api_v1_prefix)
+    app.include_router(palette_router, prefix=settings.api_v1_prefix)
+    app.include_router(separations_router, prefix=settings.api_v1_prefix)
 
     logger.info("Initialized %s in %s mode", settings.app_name, settings.app_env)
     return app

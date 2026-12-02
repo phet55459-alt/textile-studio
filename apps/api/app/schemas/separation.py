@@ -1,11 +1,11 @@
 """Validation and serialization schemas for separations, plates, and edit operations."""
 
 import uuid
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 
-from app.core.enums import EditOperationType, MaskRepresentation
+from app.core.enums import EditOperationType, MaskRepresentation, RevisionStatus
 from app.schemas.common import (
     EntityReadMixin,
     HexColor,
@@ -13,6 +13,8 @@ from app.schemas.common import (
     StrictInputSchema,
     validate_hex_matches_rgb,
 )
+from app.schemas.processing import ProcessingRunRead, RevisionRead
+from app.schemas.workspace import ArtworkAssetRead
 
 
 class PlateCreate(StrictInputSchema):
@@ -39,7 +41,7 @@ class PlateCreate(StrictInputSchema):
 
 
 class PlateRead(EntityReadMixin):
-    """Serialized plate metadata."""
+    """Serialized aligned separation plate metadata (`SRS FR-SEP-001..009`)."""
 
     organization_id: uuid.UUID
     separation_set_id: uuid.UUID
@@ -76,12 +78,14 @@ class SeparationSetCreate(StrictInputSchema):
     settings_json: dict[str, Any] = Field(default_factory=dict)
 
 
-class SeparationSetRead(EntityReadMixin):
-    """Serialized separation set with aligned plate records."""
+class SeparationSetSummaryRead(EntityReadMixin):
+    """Compact revision summary of a generated separation set."""
 
     organization_id: uuid.UUID
     job_id: uuid.UUID
     revision_id: uuid.UUID
+    revision_number: int | None = None
+    revision_status: RevisionStatus | None = None
     palette_id: uuid.UUID | None = None
     processing_run_id: uuid.UUID | None = None
     composite_preview_asset_id: uuid.UUID | None = None
@@ -93,6 +97,47 @@ class SeparationSetRead(EntityReadMixin):
     algorithm_name: str
     algorithm_version: str
     settings_json: dict[str, Any]
+    plate_count: int = 0
+    visible_plate_count: int = 0
+    is_working_draft: bool = False
+    is_baseline: bool = True
+    has_unsaved_edits: bool = False
+    unsaved_edit_count: int = 0
+    can_undo: bool = False
+    can_redo: bool = False
+    baseline_revision_id: uuid.UUID | None = None
+    validation_summary: dict[str, Any] | None = None
+
+
+class SeparationSetRead(EntityReadMixin):
+    """Serialized separation set with aligned plate records."""
+
+    organization_id: uuid.UUID
+    job_id: uuid.UUID
+    revision_id: uuid.UUID
+    revision_number: int | None = None
+    revision_status: RevisionStatus | None = None
+    palette_id: uuid.UUID | None = None
+    processing_run_id: uuid.UUID | None = None
+    composite_preview_asset_id: uuid.UUID | None = None
+    canvas_width: int
+    canvas_height: int
+    origin_x: int
+    origin_y: int
+    mask_representation: MaskRepresentation
+    algorithm_name: str
+    algorithm_version: str
+    settings_json: dict[str, Any]
+    plate_count: int = 0
+    visible_plate_count: int = 0
+    is_working_draft: bool = False
+    is_baseline: bool = True
+    has_unsaved_edits: bool = False
+    unsaved_edit_count: int = 0
+    can_undo: bool = False
+    can_redo: bool = False
+    baseline_revision_id: uuid.UUID | None = None
+    validation_summary: dict[str, Any] | None = None
     plates: list[PlateRead] = Field(default_factory=list)
 
 
@@ -118,3 +163,146 @@ class EditOperationRead(EntityReadMixin):
     parameters_json: dict[str, Any]
     snapshot_asset_id: uuid.UUID | None = None
     created_by_id: uuid.UUID | None = None
+
+
+class SeparationConfigRead(BaseModel):
+    """Configured Phase 8/9 separation engine & plate editor constraints."""
+
+    matching_rules: list[Literal["exact_rgb", "nearest_cielab"]]
+    default_alpha_threshold: int
+    max_image_pixels: int
+    max_image_dimension_px: int
+    supported_mask_representation: MaskRepresentation
+    limits_provisional: bool = True
+    max_brush_size_px: int = 128
+    max_morph_radius_px: int = 5
+    enable_production_sensitive_ops: bool = False
+    snapshot_interval: int = 5
+
+
+class SeparationStartRequest(StrictInputSchema):
+    """Parameters to enqueue an asynchronous colour separation run on a confirmed palette."""
+
+    palette_id: uuid.UUID | None = None
+    matching_rule: Literal["exact_rgb", "nearest_cielab"] | None = None
+    tolerance_delta_e: float | None = Field(default=None, ge=0.0, le=100.0)
+    ignore_transparent: bool | None = None
+    alpha_threshold: int | None = Field(default=None, ge=1, le=255)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class PlateUpdateRequest(StrictInputSchema):
+    """Update visibility or name of a generated plate in an unlocked separation revision."""
+
+    is_visible: bool | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> "PlateUpdateRequest":
+        if self.is_visible is None and self.name is None:
+            raise ValueError("Provide at least one plate field to update (is_visible or name).")
+        return self
+
+
+class JobSeparationStateRead(BaseModel):
+    """Hydrated separation state, confirmed palette reference, runs, and generated plate sets."""
+
+    job_id: uuid.UUID
+    source_asset: ArtworkAssetRead | None = None
+    confirmed_palette_id: uuid.UUID | None = None
+    latest_run: ProcessingRunRead | None = None
+    recent_runs: list[ProcessingRunRead]
+    active_separation_set: SeparationSetRead | None = None
+    separation_sets: list[SeparationSetSummaryRead]
+    revisions: list[RevisionRead]
+    config: SeparationConfigRead
+
+
+class PlateEditApplyRequest(StrictInputSchema):
+    """Validated Phase 9 separation plate edit operation request."""
+
+    plate_id: uuid.UUID | None = None
+    operation_type: Literal[
+        "brush",
+        "erase",
+        "fill",
+        "recolour_region",
+        "merge_plates",
+        "split_plate",
+        "rename_plate",
+        "update_swatch",
+        "morphology",
+    ]
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+class SelectRegionRequest(StrictInputSchema):
+    """Coordinate seed input for connected-region inspection on an active plate mask."""
+
+    plate_id: uuid.UUID
+    seed_x: int = Field(ge=0)
+    seed_y: int = Field(ge=0)
+    connectivity: Literal[4, 8] = 8
+
+
+class BoundingBoxRead(BaseModel):
+    """Aligned bounding box inside the separation canvas coordinate system."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+class SelectRegionResponse(BaseModel):
+    """Result of connected-component selection on the active plate."""
+
+    matched: bool
+    plate_id: uuid.UUID
+    seed_x: int
+    seed_y: int
+    connectivity: Literal[4, 8]
+    pixel_count: int
+    bounding_box: BoundingBoxRead | None = None
+    preview_png_base64: str | None = None
+    reason: str | None = None
+
+
+class MorphologyPreviewRequest(StrictInputSchema):
+    """Request to preview a config-gated morphological operation on a plate mask."""
+
+    plate_id: uuid.UUID
+    operation: Literal["dilate", "erode", "open", "close"]
+    radius_px: int = Field(ge=1, le=20)
+
+
+class MorphologyPreviewResponse(BaseModel):
+    """Preview payload for explicit geometry-altering morphology (`TAD §8.4`)."""
+
+    plate_id: uuid.UUID
+    operation: Literal["dilate", "erode", "open", "close"]
+    radius_px: int
+    pixel_count: int
+    coverage_percent: float
+    preview_png_base64: str
+
+
+class SaveRevisionRequest(StrictInputSchema):
+    """Finalize current unsaved edits into a committed named revision snapshot."""
+
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+class EditHistoryStateRead(BaseModel):
+    """Authoritative edit operation stack + active separation set state."""
+
+    separation_set: SeparationSetRead
+    operations: list[EditOperationRead]
+    can_undo: bool
+    can_redo: bool
+    has_unsaved_edits: bool
+    unsaved_edit_count: int
+    active_sequence_number: int
+    is_working_draft: bool
+    is_baseline: bool
+    baseline_revision_id: uuid.UUID | None = None

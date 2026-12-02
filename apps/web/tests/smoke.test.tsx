@@ -28,8 +28,8 @@ describe("Phase 1 frontend foundation smoke tests", () => {
 
     render(<HomePage />);
 
-    expect(screen.getByRole("heading", { name: "Textile Studio Foundation" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Inspect route placeholders" })).toHaveAttribute(
+    expect(screen.getByRole("heading", { name: "Textile Studio Workspace" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open dashboard" })).toHaveAttribute(
       "href",
       "/dashboard"
     );

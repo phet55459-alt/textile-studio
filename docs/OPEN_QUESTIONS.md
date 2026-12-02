@@ -20,16 +20,16 @@ This document separates immediate engineering blockers from product/production d
 
 | ID | Question / Decision | Impacted Phase | Notes |
 |---|---|---|---|
-| **OQ-ENV-01** | How will PostgreSQL and Redis run locally on Windows? (`docker` and `psql` are not installed on this machine.) | Phase 1 | Options: (a) Install Docker Desktop + `docker-compose`, (b) Install local PostgreSQL + Redis/Memurai, or (c) Use hosted dev Postgres/Redis while keeping SQLite out of production migrations. |
-| **OQ-ENV-02** | Confirm `npm` (installed) vs installing `pnpm` for `apps/web` dependency management. | Phase 1 | Only `npm 10.9.2` is currently on PATH. |
+| **OQ-ENV-01** | Supabase PostgreSQL (`DATABASE_URL`) connection string & Redis worker setup for local dev. | Phase 2 / Next | User selected **Supabase**. Set `DATABASE_URL` (Session Pooler IPv4 URI + `?sslmode=require`) in `.env` and enable RLS on Supabase `public` tables. |
+| **OQ-ENV-02** | Confirm `npm` (installed) vs installing `pnpm` for `apps/web` dependency management. | Phase 1 | `npm 10.9.2` in active use (`package-lock.json` committed). |
 | **OQ-ENV-03** | Workspace lives in `OneDrive\Pictures\Desktop\textile studio`. Can `.venv/`, `node_modules/`, and local `storage/` be placed or excluded properly to avoid OneDrive sync locks? | Phase 1 | Large/churning folders inside OneDrive can cause file-lock errors during builds, SQLite/storage writes, and Playwright runs. |
-| **OQ-AUTH-01** | Which authentication method and account model is required for MVP? (`SRS §10 #5`, `Security §17`) | Phase 2 | Email/password vs external OIDC/IdP; invitation-only vs self-registration; MFA mandatory for Owner/Admin or deferred to P1 (`Security §5.3`); session TTL. |
+| **OQ-AUTH-01** | Auth flow specifics on **Supabase Auth**: invitation-only vs self-registration, browser token/HTTP-only cookie bridge, MFA for Owner/Admin, and session TTL. (`SRS §10 #5`, `Security §17`) | Auth Phase | Provider decided (**Supabase Auth**); account onboarding, MFA, and cookie/session transport remain to confirm. |
 | **OQ-AUTH-02** | Is multi-organization membership + organization switcher enabled in MVP R1? (`SRS §10 #6`, `Frontend Spec §18`) | Phase 2 | Schema will support multi-org (`organization_memberships`); confirm whether UI switcher is needed in R1. |
 | **OQ-AUTH-03** | Confirm exact permission matrix (`Scoped` project assignment rules, Designer export rights, self-approval policy `allow_self_approval=False` default). (`Security §4.4, §17`) | Phase 2 | Needed before finalizing backend RBAC policy table and tests. |
 | **OQ-TECH-04** | Worker selection: Celery vs Dramatiq (and Windows local dev compatibility). (`TAD §23`) | Phase 1 / 4 | Needs decision or dispatcher abstraction so background tasks run reliably on Windows dev and Linux prod. |
 | **OQ-TECH-05** | Canvas selection: Konva.js vs Fabric.js + large-image mask/preview rendering strategy. (`SRS §10 #9–10`, `TAD §23`) | Phase 6 | Conduct short technical comparison before implementing interactive drawing tools. |
 | **OQ-TECH-06** | Save / autosave model and operation batching (`SRS §10 #8`, `TAD §12.5`) | Phase 6 / 7 | Explicit Save revision + immediate operation persistence vs client stroke batching with server commit. |
-| **OQ-PERF-01** | Initial upload size limit (`MAX_UPLOAD_SIZE_MB`) and image dimension/pixel limit (`MAX_IMAGE_PIXELS`). (`SRS §10 #3`, `TS-102`) | Phase 3 / 8 | Must be configurable via env/config; finalized after benchmarking real customer fixtures (`TS-102`). |
+| **OQ-PERF-01** | Initial upload size limit (`MAX_UPLOAD_SIZE_MB`) and image dimension/pixel limit (`MAX_IMAGE_PIXELS`, `MAX_IMAGE_DIMENSION_PX`). (`SRS §10 #3`, `TS-102`) | Phase 6 / 8 | Provisional env-configurable defaults active (`MAX_UPLOAD_SIZE_MB=50`, `MAX_IMAGE_PIXELS=100000000`, `MAX_IMAGE_DIMENSION_PX=20000`, `ALLOWED_UPLOAD_FORMATS=png,jpeg`, `THUMBNAIL_MAX_SIZE_PX=640`); finalize after benchmarking real customer fixtures (`TS-102`). |
 
 ---
 
@@ -45,7 +45,7 @@ These items come from `Master Blueprint §17, §23`, `SRS §10`, and `TAD §23`.
 | **OQ-PROD-04** | Exact first export contract: PNG vs TIFF encoding, file naming convention, ZIP folder structure, JSON/CSV manifest fields | Phase 7 Export Finalization |
 | **OQ-PROD-05** | Output polarity per plate (positive vs negative) | **Explicitly gated out of MVP until confirmed** |
 | **OQ-PROD-06** | Required target DPI, physical print width, and repeat length tolerances | Phase 7 Preflight Rules (`FR-PF-005` optional until set) |
-| **OQ-PROD-07** | Typical and maximum colour/screen count per design | Phase 4 / 7 Soft warnings/limits |
+| **OQ-PROD-07** | Typical and maximum colour/screen count per design | Phase 7 / 8 Provisional limits active (`ANALYSIS_MAX_EXACT_COLOURS=256`, `ANALYSIS_DEFAULT_TARGET_COLOURS=12`, `ANALYSIS_MIN_TARGET_COLOURS=2`, `ANALYSIS_MAX_TARGET_COLOURS=64`, `ANALYSIS_DEFAULT_IGNORE_TRANSPARENT=true`, `ANALYSIS_ALPHA_THRESHOLD=1`) |
 | **OQ-PROD-08** | Artwork style mix (flat colour, gradients, textures, anti-aliased edges, photographic) | Phase 4 Quantization / Phase 8 Accuracy Benchmarks |
 | **OQ-PROD-09** | Trapping / overlap rules and underbase / ground layer requirements | **Explicitly excluded from MVP** (R2 only after validation) |
 | **OQ-PROD-10** | Spot-channel naming, ordering, and layered/multichannel PSD requirements | **Explicitly excluded from MVP** (R2 after Photoshop/RIP testing) |
@@ -60,7 +60,7 @@ These items come from `Master Blueprint §17, §23`, `SRS §10`, and `TAD §23`.
 
 | ID | Open Operational / Security Decision | Blocks Milestone |
 |---|---|---|
-| **OQ-SEC-01** | Object storage provider (S3, Cloudflare R2, MinIO, GCS) and server-side encryption configuration | Production / Commercial Pilot |
+| **OQ-SEC-01** | Storage provider & encryption: **Supabase Storage** (private buckets + S3-compatible/backend-authorized signed URLs). | Upload / Export | Provider decided (**Supabase Storage**); confirm bucket privacy, RLS/policies, and SSE configuration before pilot data. |
 | **OQ-SEC-02** | Signed download link expiry duration (shortest practical TTL) | Phase 7 / Pilot Gate |
 | **OQ-SEC-03** | Data retention durations for originals, working plates, previews, exports, audit logs, and soft-delete recovery window | Commercial Pilot (`Security §15.5`) |
 | **OQ-SEC-04** | Permanent deletion & backup-expiry workflow implementation | Commercial Pilot (`Security §11.2`) |

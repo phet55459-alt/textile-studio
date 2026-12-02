@@ -1,0 +1,268 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { AppShell } from "@/components/app-shell";
+import { ProtectedGate } from "@/components/protected-gate";
+import { AuthProvider } from "@/features/auth/auth-context";
+import LoginPage from "@/app/login/page";
+import { selectOrganization } from "@/services/api-client";
+
+const mockReplace = vi.fn();
+const mockPush = vi.fn();
+let mockPathname = "/dashboard";
+let mockSearchParams = new URLSearchParams();
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: mockReplace, push: mockPush }),
+  usePathname: () => mockPathname,
+  useSearchParams: () => mockSearchParams,
+}));
+
+function makeMeResponse(options?: {
+  roleKey?: "owner_admin" | "viewer";
+  withMemberships?: boolean;
+}) {
+  const roleKey = options?.roleKey ?? "owner_admin";
+  const withMemberships = options?.withMemberships ?? true;
+  const permissions =
+    roleKey === "owner_admin"
+      ? [
+          "org:dashboard:view",
+          "project:view",
+          "project:create",
+          "member:manage",
+          "org:settings:manage",
+          "audit:view",
+        ]
+      : ["org:dashboard:view", "project:view", "artwork:view", "export:download"];
+
+  const membership = {
+    membership_id: "m-1",
+    organization_id: "org-1",
+    organization_name: "Atelier One",
+    organization_slug: "atelier-one",
+    organization_status: "active",
+    role_key: roleKey,
+    role_name: roleKey === "owner_admin" ? "Owner / Admin" : "Viewer",
+    status: "active",
+    permissions,
+  };
+
+  return {
+    user: {
+      id: "u-1",
+      email: "user@atelier.test",
+      full_name: "Atelier User",
+      auth_provider: "supabase",
+      is_active: true,
+      created_at: "2026-11-27T00:00:00Z",
+      updated_at: "2026-11-27T00:00:00Z",
+    },
+    active_organization_id: withMemberships ? "org-1" : null,
+    active_organization: withMemberships ? membership : null,
+    memberships: withMemberships ? [membership] : [],
+    allow_self_registration: true,
+  };
+}
+
+describe("Phase 3 auth, protected routes, CSRF, and permission-aware UI tests", () => {
+  beforeEach(() => {
+    mockReplace.mockReset();
+    mockPush.mockReset();
+    mockPathname = "/dashboard";
+    mockSearchParams = new URLSearchParams();
+    document.cookie = "ts_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("redirects unauthenticated user with expired session notice to /login", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/refresh")) {
+        return Promise.resolve(new Response(null, { status: 401 }));
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error: { code: "SESSION_EXPIRED", message: "Your session has expired." },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    });
+
+    render(
+      <AuthProvider>
+        <ProtectedGate requiredPermission="org:dashboard:view">
+          <div>Protected Dashboard Content</div>
+        </ProtectedGate>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(mockReplace).toHaveBeenCalledWith("/login?reason=expired&next=%2Fdashboard");
+    });
+    expect(screen.queryByText("Protected Dashboard Content")).not.toBeInTheDocument();
+  });
+
+  it("displays no-workspace state when authenticated user has zero memberships", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(makeMeResponse({ withMemberships: false })), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    render(
+      <AuthProvider>
+        <ProtectedGate requiredPermission="org:dashboard:view">
+          <div>Protected Dashboard Content</div>
+        </ProtectedGate>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "No workspace assigned" })).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Protected Dashboard Content")).not.toBeInTheDocument();
+  });
+
+  it("hides admin nav and renders 403 Unauthorized screen for Viewer role", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(makeMeResponse({ roleKey: "viewer" })), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    render(
+      <AuthProvider>
+        <AppShell>
+          <ProtectedGate requiredPermission="member:manage">
+            <div>Admin Members Table</div>
+          </ProtectedGate>
+        </AppShell>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", {
+          name: "You don't have permission to perform this action.",
+        })
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("link", { name: "Settings" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Admin Members Table")).not.toBeInTheDocument();
+  });
+
+  it("shows Settings nav for Owner/Admin and includes X-CSRF-Token on mutations", async () => {
+    document.cookie = "ts_csrf=csrf-token-xyz; path=/";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/organizations/select")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(makeMeResponse({ roleKey: "owner_admin" })), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(makeMeResponse({ roleKey: "owner_admin" })), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+
+    render(
+      <AuthProvider>
+        <AppShell>
+          <div>Shell Ready</div>
+        </AppShell>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("link", { name: "Settings" })).toBeInTheDocument();
+    });
+
+    await selectOrganization("org-1");
+    const selectCall = fetchSpy.mock.calls.find((call) =>
+      String(call[0]).endsWith("/api/v1/organizations/select")
+    );
+    expect(selectCall).toBeDefined();
+    expect(selectCall?.[1]?.credentials).toBe("include");
+    expect((selectCall?.[1]?.headers as Record<string, string>)["X-CSRF-Token"]).toBe(
+      "csrf-token-xyz"
+    );
+  });
+
+  it("prevents duplicate login submission and renders generic login error", async () => {
+    let resolveLogin!: (val: Response) => void;
+    const pendingLogin = new Promise<Response>((resolve) => {
+      resolveLogin = resolve;
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/me")) {
+        return Promise.resolve(new Response(null, { status: 401 }));
+      }
+      if (url.endsWith("/api/v1/auth/config")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ auth_provider: "supabase", allow_self_registration: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/api/v1/auth/login")) {
+        return pendingLogin;
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>
+    );
+
+    fireEvent.change(screen.getByLabelText("Work email"), {
+      target: { value: "user@atelier.test" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "wrong-password" },
+    });
+
+    const submitButton = screen.getByRole("button", { name: "Sign in" });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Signing in..." })).toBeDisabled();
+    });
+    const loginCalls = fetchSpy.mock.calls.filter((call) =>
+      String(call[0]).endsWith("/api/v1/auth/login")
+    );
+    expect(loginCalls).toHaveLength(1);
+
+    resolveLogin(
+      new Response(
+        JSON.stringify({
+          error: { code: "INVALID_CREDENTIALS", message: "Invalid email or password." },
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("Invalid email or password.");
+    });
+  });
+});

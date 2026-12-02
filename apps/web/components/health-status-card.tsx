@@ -2,6 +2,11 @@
 
 import { useCallback, useEffect, useState } from "react";
 
+import { ErrorState, Skeleton } from "@/components/feedback/states";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { RefreshIcon } from "@/components/ui/icons";
 import { ApiClientError, getBackendHealth } from "@/services/api-client";
 import type { HealthResponse } from "@/types/api";
 
@@ -42,42 +47,46 @@ export function HealthStatusCard() {
   }, [loadHealth]);
 
   return (
-    <section
-      aria-labelledby="backend-status-heading"
-      className="rounded-lg border border-border bg-surface p-5 shadow-sm"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 id="backend-status-heading" className="text-base font-semibold text-ink">
-            Backend API Health
-          </h2>
-          <p className="mt-1 text-sm text-muted">
+    <Card aria-labelledby="backend-status-heading">
+      <CardHeader
+        title={<span id="backend-status-heading">Backend API Health</span>}
+        description={
+          <>
             Verifies connectivity to <code className="font-mono text-xs">/api/v1/health</code>.
-          </p>
-        </div>
+          </>
+        }
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            loading={state.status === "loading"}
+            loadingText="Checking..."
+            onClick={() => void loadHealth()}
+            leftIcon={<RefreshIcon className="h-3.5 w-3.5" />}
+          >
+            Refresh status
+          </Button>
+        }
+      />
 
-        <button
-          type="button"
-          onClick={() => void loadHealth()}
-          disabled={state.status === "loading"}
-          className="inline-flex min-h-[44px] items-center justify-center rounded-md border border-border bg-surface px-4 py-2 text-sm font-medium text-ink transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          {state.status === "loading" ? "Checking..." : "Refresh status"}
-        </button>
-      </div>
-
-      <div className="mt-4 border-t border-slate-200 pt-4" aria-live="polite">
+      <CardContent aria-live="polite">
         {state.status === "loading" && (
-          <p className="text-sm text-muted">Checking backend service availability...</p>
+          <div role="status" className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <span className="visually-hidden">Checking backend service availability...</span>
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-10 w-full" />
+          </div>
         )}
 
         {state.status === "ready" && (
-          <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
+          <dl className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-3">
             <div>
               <dt className="text-xs font-medium uppercase tracking-wide text-muted">Status</dt>
-              <dd className="mt-1 inline-flex items-center gap-2 font-medium text-emerald-700">
-                <span className="h-2 w-2 rounded-full bg-emerald-600" aria-hidden="true" />
-                Online ({state.data.status})
+              <dd className="mt-1">
+                <Badge variant="success" dot>
+                  Online ({state.data.status})
+                </Badge>
               </dd>
             </div>
             <div>
@@ -96,15 +105,14 @@ export function HealthStatusCard() {
         )}
 
         {state.status === "error" && (
-          <div
-            role="alert"
-            className="rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-900"
-          >
-            <p className="font-medium">Backend unreachable ({state.code})</p>
-            <p className="mt-1 text-rose-800">{state.message}</p>
-          </div>
+          <ErrorState
+            compact
+            title="Backend unreachable"
+            code={state.code}
+            message={state.message}
+          />
         )}
-      </div>
-    </section>
+      </CardContent>
+    </Card>
   );
 }

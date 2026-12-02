@@ -1,10 +1,12 @@
-"""Identity, organization, membership, and RBAC role/permission models."""
+"""Identity, organization, membership, session, invitation, and RBAC models."""
 
 import uuid
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     Boolean,
+    DateTime,
     ForeignKey,
     Index,
     String,
@@ -16,6 +18,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.enums import (
     AuthProvider,
+    InvitationStatus,
     MembershipStatus,
     OrganizationStatus,
     OrgRole,
@@ -177,3 +180,92 @@ class OrganizationMembership(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     role: Mapped["Role"] = relationship(back_populates="memberships")
     invited_by: Mapped["User | None"] = relationship(foreign_keys=[invited_by_user_id])
+
+
+class AuthSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Server-tracked authentication session supporting immediate revocation and rotation."""
+
+    __tablename__ = "auth_sessions"
+    __table_args__ = (Index("ix_auth_sessions_user_revoked", "user_id", "revoked_at"),)
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    active_organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    auth_provider: Mapped[AuthProvider] = mapped_column(
+        str_enum(AuthProvider, length=32),
+        nullable=False,
+        default=AuthProvider.SUPABASE,
+    )
+    access_token_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True, index=True
+    )
+    refresh_token_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True, index=True
+    )
+    csrf_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    access_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    refresh_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    user: Mapped["User"] = relationship(foreign_keys=[user_id])
+    active_organization: Mapped["Organization | None"] = relationship(
+        foreign_keys=[active_organization_id]
+    )
+
+
+class OrganizationInvitation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Organization-scoped membership invitation with hashed token and expiry."""
+
+    __tablename__ = "organization_invitations"
+    __table_args__ = (
+        Index("ix_org_invitations_org_email_status", "organization_id", "email", "status"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    email: Mapped[str] = mapped_column(String(320), nullable=False, index=True)
+    role_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("roles.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    status: Mapped[InvitationStatus] = mapped_column(
+        str_enum(InvitationStatus, length=32),
+        nullable=False,
+        default=InvitationStatus.PENDING,
+    )
+    invited_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    accepted_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    organization: Mapped["Organization"] = relationship(foreign_keys=[organization_id])
+    role: Mapped["Role"] = relationship(foreign_keys=[role_id])
+    invited_by: Mapped["User | None"] = relationship(foreign_keys=[invited_by_user_id])
+    accepted_by: Mapped["User | None"] = relationship(foreign_keys=[accepted_by_user_id])

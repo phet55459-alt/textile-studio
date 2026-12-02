@@ -6,7 +6,7 @@
 - `documents/Textile_Studio_Feature_Ticket_List_v1.0.md` (`TS-001`–`TS-124`)
 - `documents/Textile_Studio_Security_and_Access_Control_v1.0.md` (`SEC-*` / `§15`)
 
-**Current Implementation Status:** Phase 1 (`TS-010`, `NFR-SEC-004`, `NFR-MAINT-*`) and Phase 2 (Database schema, Alembic migrations `0001`–`0002`, domain ORM models, tenant composite FKs, and Pydantic schemas) **Implemented & Verified**; API/UI feature workflows remain `Not Started` pending subsequent phases.
+**Current Implementation Status:** Phase 1 (`TS-010`), Phase 2 (Database schema, Alembic `0001`–`0002`, domain ORM models & schemas), Phase 3 (`TS-011`–`TS-013`, `TS-090`, `TS-092`, `TS-093`), Phase 4 UI Shell, Phase 5 (`TS-014`, `TS-020`, `FR-PROJ-001..009`, Alembic `0004`), and **Phase 6 (`TS-021`–`TS-023`, `TS-091`, `FR-UP-001..010` Artwork Upload, Private Storage & Preview, Alembic `0005`) Implemented & Verified**; async colour analysis & separation pipelines remain `Not Started` pending upcoming phases.
 
 ---
 
@@ -42,31 +42,31 @@
 | Ticket / Req ID | Priority / Rel | Description | Target Phase | Status | Required Verification / Test |
 |---|---|---|---|---|---|
 | **TS-010** | P0 / R1 | Web & backend application foundation, routing, API client, global error/loading/404, lint/build | Phase 1 | **Implemented (Phase 1)** | Verified: `ruff`, `mypy`, `pytest` (9 passed), `next lint`, `prettier`, `tsc --noEmit`, `next build`, `vitest` (3 passed), live server smoke check |
-| **FR-AUTH-001..002 / TS-011** | P0 / R1 | Secure user authentication, duplicate submit prevention, safe errors, logout session invalidation | Phase 2 | Not Started | Auth API tests (valid/invalid login, rate limit, logout revokes token/session, UI redirect) |
-| **FR-AUTH-003..005 / TS-012** | P0 / R1 | Load user profile & org memberships; display/switch active org; clear cached org state on switch | Phase 2 | Not Started | API membership tests; frontend state-clear test on org switch |
-| **FR-AUTH-006..008 / TS-013** | P0 / R1 | Role-aware UI + backend RBAC across 5 roles; expired session clear; block self-role elevation | Phase 2 | Not Started | RBAC matrix unit/API tests (all 5 roles, 403 on unauthorized API calls, self-elevation rejection) |
-| **FR-ORG-001..003 / TS-090** | P0 / R1 | Tenant isolation at DB, API & storage layers; private-by-default assets | Phase 2 | Not Started | Cross-tenant IDOR API tests (Org A vs Org B project/job/asset/revision/export) & storage key check |
-| **FR-ORG-004..005 / TS-092** | P0 / R1 | Immutable audit events (actor, org, action, target, timestamp) for critical operations without secrets | Phase 2 | Not Started | Audit integration tests verifying event creation, no secrets/artwork logged, & no user edit/delete |
+| **FR-AUTH-001..002 / TS-011** | P0 / R1 | Secure user authentication, duplicate submit prevention, safe errors, logout session invalidation | Phase 3 | **Implemented (Phase 3)** | Verified: `test_auth_and_supabase.py` & `auth.test.tsx` (login/register/refresh/logout, duplicate click guard, rate limits) |
+| **FR-AUTH-003..005 / TS-012** | P0 / R1 | Load user profile & org memberships; display/switch active org; clear cached org state on switch | Phase 3 | **Implemented (Phase 3)** | Verified: `/api/v1/me`, `/organizations/select`, `AuthProvider` state reset & `workspaceRevision` invalidation |
+| **FR-AUTH-006..008 / TS-013** | P0 / R1 | Role-aware UI + backend RBAC across 5 roles; expired session clear; block self-role elevation | Phase 3 | **Implemented (Phase 3)** | Verified: `test_rbac_and_isolation.py` (5-role matrix, self-role block, immediate revocation) & `auth.test.tsx` |
+| **FR-ORG-001..003 / TS-090** | P0 / R1 | Tenant isolation at DB, API & storage layers; private-by-default assets | Phase 3 | **Implemented (Phase 3)** | Verified: composite tenant FKs, RLS `0003`, & cross-org read/write denial tests (`403`) |
+| **FR-ORG-004..005 / TS-092** | P0 / R1 | Immutable audit events (actor, org, action, target, timestamp) for critical operations without secrets | Phase 3 | **Implemented (Phase 3)** | Verified: `record_audit_event`, `/audit-events`, secret redaction & RBAC tests |
 
 ### 2.3 Dashboard, Projects, Jobs & Artwork Intake (Phase 3)
 
 | Ticket / Req ID | Priority / Rel | Description | Target Phase | Status | Required Verification / Test |
 |---|---|---|---|---|---|
-| **FR-PROJ-009 / TS-014** | P0–P1 / R1 | Dashboard with recent jobs, New Job CTA, status summary, search/filter, loading/empty/error states | Phase 3 | Not Started | Frontend component & integration tests (empty, filtered no-results, error retry, pagination) |
-| **FR-PROJ-001..008 / TS-020** | P0 / R1 | Create & reopen projects/jobs; customer reference; status lifecycle (`Draft`..`Archived`); asset links | Phase 3 | Not Started | Project/Job CRUD API tests, org scoping checks, status transition validation |
-| **FR-UP-001..005 / TS-021 / TS-091** | P0 / R1 | PNG/JPEG upload (picker + drag/drop), magic-byte signature, size/pixel limits, progress/cancel, safe errors | Phase 3 | Not Started | Upload security tests (spoofed extension, corrupt bytes, oversized file, pixel bomb, valid PNG/JPEG) |
-| **FR-UP-006..007 / TS-022** | P0 / R1 | Extract & display filename, file size, width, height, pixel count, colour mode, alpha, DPI metadata, checksum | Phase 3 | Not Started | Metadata extraction unit tests on RGB, RGBA, grayscale, indexed PNG, EXIF/JFIF DPI fixtures |
-| **FR-UP-008..010 / TS-023** | P0 / R1 | Preserve immutable original artwork + SHA-256 checksum; link derived assets to org/job/creator | Phase 3 | Not Started | Source immutability test verifying checksum before/after downstream failures or edits |
+| **FR-PROJ-009 / TS-014** | P0–P1 / R1 | Dashboard with recent jobs, New Job/Project CTA, status summary, search/filter, loading/empty/error states | Phase 5 (Projects/Jobs) | **Implemented (Phase 5)** | Verified: `test_projects_jobs_activity.py` & `projects-jobs.test.tsx` (real dashboard summaries, empty state, error retry, activity tab) |
+| **FR-PROJ-001..008 / TS-020** | P0 / R1 | Create & reopen projects/jobs; customer reference; status lifecycle (`Draft`..`Archived`); asset links | Phase 5 (Projects/Jobs) | **Implemented (Phase 5)** | Verified: `test_projects_jobs_activity.py` & `projects-jobs.test.tsx` (CRUD, search/sort/pagination, status transition validation, RBAC, org isolation, activity trail) |
+| **FR-UP-001..005 / TS-021 / TS-091** | P0 / R1 | PNG/JPEG upload (picker + drag/drop), magic-byte signature, provisional size/pixel limits (`50 MB`, `100 MP`, `20,000 px`), progress/cancel, safe errors | Phase 6 | **Implemented (Phase 6)** | Verified: `test_artwork_upload_and_storage.py` & `artwork-upload.test.tsx` (spoofed extension, corrupt bytes, oversized 413, pixel bomb, path traversal, progress/cancel) |
+| **FR-UP-006..007 / TS-022** | P0 / R1 | Extract & display filename, file size, width, height, pixel count, colour mode, alpha, DPI metadata, checksum | Phase 6 | **Implemented (Phase 6)** | Verified: `test_artwork_upload_and_storage.py` & `artwork-upload.test.tsx` on RGB/RGBA PNG & JPEG with DPI fixtures |
+| **FR-UP-008..010 / TS-023** | P0 / R1 | Preserve immutable original artwork + SHA-256 checksum; link derived preview (`source_preview`) cleanly with recovery; tenant-isolated access | Phase 6 | **Implemented (Phase 6)** | Verified: `test_artwork_upload_and_storage.py` (bit-for-bit original intact across preview failure/recovery & replace/remove, cross-org denied) |
 
-### 2.4 Async Pipeline, Colour Analysis & Palettes (Phase 4)
+### 2.4 Async Pipeline, Colour Analysis & Palettes (Phase 7)
 
 | Ticket / Req ID | Priority / Rel | Description | Target Phase | Status | Required Verification / Test |
 |---|---|---|---|---|---|
-| **TS-100 / TS-101** | P0 / R1 | Async worker execution for analysis/separation/preflight/export; `ProcessingRun` states, progress, safe retry | Phase 4 | Not Started | Worker dispatch/status integration tests, failure preservation & idempotency tests |
-| **FR-COL-001..004 / TS-030 / TS-031** | P0 / R1 | Trigger async colour analysis; generate palette with swatches, IDs, HEX/RGB, pixel & % coverage | Phase 4 | Not Started | Engine unit tests on deterministic colour fixtures verifying exact RGB/HEX & coverage percentages |
-| **FR-COL-009..010 / TS-032** | P0 / R1 | Exact colour extraction preserving original values without silent quantization | Phase 4 | Not Started | Flat-colour PNG fixture test verifying 1:1 exact RGB extraction and `exact` origin tag |
-| **FR-COL-011..012 / TS-033** | P0 / R1 | User-controlled palette reduction/quantization to target N colours; explicit pixel-change notice; original intact | Phase 4 | Not Started | Quantization engine tests (target N, locked colour preservation) + UI warning disclosure test |
-| **FR-COL-005..008 / TS-034 / TS-035** | P0 / R1 | Rename, select/deselect, merge, lock/unlock palette entries; confirm palette & dispatch separation run | Phase 4 | Not Started | Palette mutation API tests (recalculated coverage, duplicate submission guard, revision linkage) |
+| **TS-100 / TS-101** | P0 / R1 | Async task dispatcher & execution for analysis; `ProcessingRun` states (`queued`/`running`/`succeeded`/`failed`), progress, safe retry, idempotency | Phase 7 | **Implemented (Phase 7)** | Verified: `test_analysis_and_palette_api.py` (queued -> succeeded transition, idempotency key, failed state preservation, retry count & recovery) |
+| **FR-COL-001..004 / TS-030 / TS-031** | P0 / R1 | Trigger colour analysis; generate palette with swatches, IDs, HEX/RGB, pixel & % coverage, algorithm version & reproducibility params | Phase 7 | **Implemented (Phase 7)** | Verified: `test_palette_engine.py` (deterministic fixtures, alpha exclusion toggle, exact coverage math) & `palette-analysis.test.tsx` |
+| **FR-COL-009..010 / TS-032** | P0 / R1 | Exact colour extraction preserving original values without silent quantization; safe rejection when exceeding configurable limit (`256`) | Phase 7 | **Implemented (Phase 7)** | Verified: `test_palette_engine.py` & `test_analysis_and_palette_api.py` (flat tri-colour PNG, 1:1 RGB/HEX, `EXACT_COLOUR_LIMIT_EXCEEDED` failure) |
+| **FR-COL-011..012 / TS-033** | P0 / R1 | User-controlled palette reduction/quantization (`2..64` colours); explicit pixel-change notice & non-ink disclaimer; original preserved untouched | Phase 7 | **Implemented (Phase 7)** | Verified: deterministic median-cut + weighted k-means gradient tests (`test_palette_engine.py`), locked colour retention, UI warning disclosure (`palette-analysis.test.tsx`) |
+| **FR-COL-005..008 / TS-034 / TS-035** | P0 / R1 | Rename palette/swatch, edit HEX/RGB (synchronized & lock-guarded), select/deselect, merge/remove with confirmation, reorder, confirm palette | Phase 7 | **Implemented (Phase 7)** | Verified: `test_analysis_and_palette_api.py` (mutation API, coverage recalculation, lock conflicts, RBAC, org isolation, SHA-256 immutability) & `palette-analysis.test.tsx` |
 
 ### 2.5 Separation Generation, Previews & Workspace Shell (Phase 5)
 
@@ -141,5 +141,5 @@
 | **NFR-REL-003** | Identical canvas dimensions and pixel alignment across all plates | Phases 5, 6, 7 | Automated plate-geometry invariant assertions & preflight checks |
 | **NFR-REL-004 / 005** | Full source/revision/algorithm/settings traceability; safe errors & retry | Phases 4–7 | Metadata lineage audit & safe error response schema tests |
 | **NFR-PERF-001..004** | Async processing, responsive UI, progress/indeterminate indicators, representative benchmarks | Phases 4, 5, 7, 8 | Worker offload checks + `TS-102` benchmark report |
-| **NFR-UX-001..007** | Desktop-first workspace, tablet drawers, mobile preview/review, all UI states, exact vs quantized clarity, non-certification copy, keyboard/a11y | Phases 1, 4–8 | Accessibility (keyboard/focus/contrast/ARIA) & Playwright viewport tests |
+| **NFR-UX-001..007** | Desktop-first workspace, tablet drawers, mobile preview/review, all UI states, exact vs quantized clarity, non-certification copy, keyboard/a11y | Phases 1, 4–8 | **Shell Baseline Implemented (Phase 4 UI)** — Responsive sidebar/drawer shell, CSS tokens, accessible primitives & states (`design-system.test.tsx`); workspace canvas/Playwright deferred to Phases 5–8 |
 | **NFR-MAINT-001..005** | Typed API client boundary, decoupled `engines/`, stable IDs & structured errors, automated testability, modular monolith | Phases 1–8 | **Baseline Implemented (Phase 1)** — `api-client.ts`, `errors.py`, `pyproject.toml`, `vitest`/`pytest` |

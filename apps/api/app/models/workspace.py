@@ -1,7 +1,7 @@
 """Project, job, and immutable artwork asset metadata models."""
 
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     BigInteger,
@@ -22,11 +22,12 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.enums import (
     AssetType,
     JobStatus,
+    PreviewStatus,
     ProjectStatus,
     StorageBackendType,
     WorkflowType,
 )
-from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, str_enum
+from app.db.base import Base, JSONDict, TimestampMixin, UUIDPrimaryKeyMixin, str_enum
 
 if TYPE_CHECKING:
     from app.models.identity import Organization, User
@@ -103,6 +104,7 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     customer_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     workflow_type: Mapped[WorkflowType] = mapped_column(
         str_enum(WorkflowType, length=64),
         nullable=False,
@@ -116,6 +118,12 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Pointer IDs avoid circular table FKs while preserving lookup ergonomics.
     source_asset_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     current_revision_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    assigned_to_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -134,6 +142,7 @@ class Job(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         overlaps="organization,jobs",
     )
     created_by: Mapped["User | None"] = relationship(foreign_keys=[created_by_id])
+    assigned_to: Mapped["User | None"] = relationship(foreign_keys=[assigned_to_id])
     assets: Mapped[list["ArtworkAsset"]] = relationship(
         back_populates="job",
         foreign_keys="[ArtworkAsset.organization_id, ArtworkAsset.job_id]",
@@ -194,6 +203,10 @@ class ArtworkAsset(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint("file_size_bytes > 0", name="file_size_positive"),
         CheckConstraint("width IS NULL OR width > 0", name="width_positive"),
         CheckConstraint("height IS NULL OR height > 0", name="height_positive"),
+        CheckConstraint(
+            "detected_unique_colours IS NULL OR detected_unique_colours >= 0",
+            name="detected_unique_colours_non_negative",
+        ),
         CheckConstraint("length(checksum_sha256) = 64", name="checksum_sha256_len"),
         Index("ix_artwork_assets_org_job_type", "organization_id", "job_id", "asset_type"),
     )
@@ -228,8 +241,20 @@ class ArtworkAsset(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     has_alpha: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     embedded_dpi_x: Mapped[float | None] = mapped_column(Float, nullable=True)
     embedded_dpi_y: Mapped[float | None] = mapped_column(Float, nullable=True)
+    embedded_metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONDict, nullable=False, default=dict
+    )
+    detected_unique_colours: Mapped[int | None] = mapped_column(Integer, nullable=True)
     checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     is_immutable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    preview_asset_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    preview_status: Mapped[PreviewStatus] = mapped_column(
+        str_enum(PreviewStatus, length=32),
+        nullable=False,
+        default=PreviewStatus.NOT_APPLICABLE,
+    )
+    preview_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

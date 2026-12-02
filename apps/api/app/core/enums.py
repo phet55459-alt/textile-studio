@@ -16,6 +16,16 @@ class AuthProvider(StrEnum):
 
     LOCAL = "local"
     OIDC = "oidc"
+    SUPABASE = "supabase"
+
+
+class InvitationStatus(StrEnum):
+    """Lifecycle status for an organization membership invitation."""
+
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
 
 
 class OrgRole(StrEnum):
@@ -174,6 +184,7 @@ class AssetType(StrEnum):
     """Role of an asset stored in private object storage."""
 
     SOURCE_ORIGINAL = "source_original"
+    SOURCE_PREVIEW = "source_preview"
     WORKING_NORMALIZED = "working_normalized"
     PLATE_MASK = "plate_mask"
     COMPOSITE_PREVIEW = "composite_preview"
@@ -181,6 +192,15 @@ class AssetType(StrEnum):
     EXPORT_PACKAGE = "export_package"
     EXPORT_MANIFEST = "export_manifest"
     PREFLIGHT_ARTIFACT = "preflight_artifact"
+
+
+class PreviewStatus(StrEnum):
+    """Preview/thumbnail derivation status for uploaded source artwork."""
+
+    PENDING = "pending"
+    READY = "ready"
+    FAILED = "failed"
+    NOT_APPLICABLE = "not_applicable"
 
 
 class StorageBackendType(StrEnum):
@@ -295,12 +315,39 @@ class AuditOutcome(StrEnum):
 
 
 class AuditAction(StrEnum):
-    """Audit event catalogue (Security & Access Control §9.1)."""
+    """Audit event catalogue (Security & Access Control §9.1 + workspace activity)."""
 
     USER_INVITED = "user_invited"
     MEMBER_REMOVED = "member_removed"
     ROLE_CHANGED = "role_changed"
+    PROJECT_CREATED = "project_created"
+    PROJECT_UPDATED = "project_updated"
+    PROJECT_ARCHIVED = "project_archived"
+    PROJECT_RESTORED = "project_restored"
+    PROJECT_DELETED = "project_deleted"
+    JOB_CREATED = "job_created"
+    JOB_UPDATED = "job_updated"
+    JOB_STATUS_CHANGED = "job_status_changed"
+    JOB_DELETED = "job_deleted"
     ARTWORK_UPLOADED = "artwork_uploaded"
+    ARTWORK_REPLACED = "artwork_replaced"
+    ARTWORK_REMOVED = "artwork_removed"
+    ARTWORK_PREVIEW_REGENERATED = "artwork_preview_regenerated"
+    ANALYSIS_STARTED = "analysis_started"
+    ANALYSIS_SUCCEEDED = "analysis_succeeded"
+    ANALYSIS_FAILED = "analysis_failed"
+    PALETTE_UPDATED = "palette_updated"
+    PALETTE_MERGED = "palette_merged"
+    SEPARATION_STARTED = "separation_started"
+    SEPARATION_SUCCEEDED = "separation_succeeded"
+    SEPARATION_FAILED = "separation_failed"
+    SEPARATION_CANCELLED = "separation_cancelled"
+    PLATE_UPDATED = "plate_updated"
+    PLATE_EDITED = "plate_edited"
+    EDIT_UNDONE = "edit_undone"
+    EDIT_REDONE = "edit_redone"
+    REVISION_SAVED = "revision_saved"
+    REVISION_DISCARDED = "revision_discarded"
     ARTWORK_DOWNLOADED = "artwork_downloaded"
     EXPORT_CREATED = "export_created"
     EXPORT_DOWNLOADED = "export_downloaded"

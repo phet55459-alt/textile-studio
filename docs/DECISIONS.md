@@ -54,8 +54,9 @@ This log records architecture decisions required at project baseline, cross-docu
 
 ## ADR-005: Backend API, Validation, ORM, and Database Stack
 - **Status:** ADOPTED BASELINE (`Master Prompt §4`, `TAD §5`, `PRD §9`)
-- **Decision:** Python `3.12` + `FastAPI` + `Pydantic v2` + `SQLAlchemy 2.x` + `Alembic` + `PostgreSQL`.
-- **Rationale:** Consistent across every document; matches Python `3.12.6` already installed locally and pairs directly with Python image-processing libraries (`OpenCV`, `NumPy`, `Pillow`).
+- **Decision:** Python `3.12` + `FastAPI` + `Pydantic v2` + `SQLAlchemy 2.x` + `Alembic` + **Supabase PostgreSQL** (`postgresql+psycopg://...?sslmode=require`).
+- **Supabase Security Note:** Because Supabase exposes `public` schema tables via PostgREST (`anon` / `authenticated` keys) by default, all application tables created in `public` must either have **Row-Level Security (RLS) enabled** with restrictive/no public policies or reside in a non-exposed private schema so client traffic goes exclusively through FastAPI RBAC & tenant isolation.
+- **Rationale:** Matches the user's Supabase infrastructure while keeping FastAPI/SQLAlchemy/Alembic as the authoritative application and schema-migration boundary.
 
 ## ADR-006: Authoritative Deterministic Image Engine
 - **Status:** ADOPTED BASELINE (`TAD §3.2, §5`, `SRS §2.1, §4.4–4.6`)
@@ -64,8 +65,8 @@ This log records architecture decisions required at project baseline, cross-docu
 
 ## ADR-007: Private Storage Abstraction & Key Layout
 - **Status:** ADOPTED BASELINE (`Security §6.3, §7`, `TAD §5, §14`)
-- **Decision:** Define a `StorageBackend` interface supporting local filesystem storage for development (`STORAGE_BACKEND=local`) and S3-compatible object storage (`STORAGE_BACKEND=s3`) for staging/production. Use opaque organization-scoped object keys (`organizations/{org_id}/jobs/{job_id}/...`) and never expose raw storage paths or public URLs.
-- **Rationale:** Enables zero-dependency local file storage while preserving strict tenant isolation and seamless migration to private S3 buckets.
+- **Decision:** Define a `StorageBackend` interface supporting local filesystem storage for development (`STORAGE_BACKEND=local`) and private S3-compatible / **Supabase Storage** private buckets (`STORAGE_BACKEND=s3`) for staging/production. Use opaque organization-scoped object keys (`organizations/{org_id}/jobs/{job_id}/...`) and never expose raw storage paths, service-role keys, or public URLs.
+- **Rationale:** Enables zero-dependency local testing while leveraging private Supabase Storage buckets with short-lived backend-authorized signed downloads.
 
 ## ADR-008: Background Queue & Worker Implementation (Celery vs. Dramatiq)
 - **Status:** PROPOSED — DECISION NEEDED BEFORE PHASE 1/4
@@ -79,9 +80,10 @@ This log records architecture decisions required at project baseline, cross-docu
 - **Recommendation:** Keep Phase 5 preview rendering simple (layered HTML5 Canvas / ImageBitmap / Konva read-only prototype) and conduct a focused comparison spike with large synthetic fixtures before locking the Phase 6 interactive brush/selection implementation.
 
 ## ADR-010: Authentication Provider & Session Mechanism
-- **Status:** PROPOSED — DECISION NEEDED BEFORE PHASE 2
-- **Context:** `Security §5, §17` and `Frontend Spec §18` mark authentication provider, password vs external IdP, MFA, and self-registration vs invite-only as OPEN.
-- **Recommendation for MVP:** Implement local email + Argon2/bcrypt password auth with **HTTP-only, Secure, SameSite cookie sessions** + **CSRF protection** + server-side session revocation table (or short-lived JWT + revocable refresh cookie) so logout, member removal, and role-change revocation work immediately without storing long-lived secrets in `localStorage`. Keep the auth boundary abstracted behind `services/auth/` so OIDC/SSO can be added in R2/R3.
+- **Status:** ADOPTED BASELINE — SUPABASE AUTH (Details in `OQ-AUTH-01..03`)
+- **Context:** User confirmed **Supabase** for authentication, database, and storage.
+- **Decision:** Integrate **Supabase Auth** (`users.external_subject` stores the Supabase user `sub` UUID, `users.auth_provider` maps external IdP / Supabase identity) while FastAPI remains authoritative for **organization membership, 5-role RBAC, tenant isolation, and audit events** (`Security §3.4, §6.2`).
+- **Security Constraints:** Never trust client-supplied organization IDs or roles; verify Supabase JWT signatures (JWKS / HS256 secret server-side) or server-managed HTTP-only session cookies; enforce immediate membership/session invalidation checks against `organization_memberships.status` on every protected API request; never expose `SUPABASE_SERVICE_ROLE_KEY` to `apps/web`.
 
 ## ADR-011: Edit History, Snapshots & Revision Immutability
 - **Status:** ADOPTED BASELINE (`TAD §8.2–8.3, §11.3`, `Security §10`)
@@ -95,3 +97,21 @@ This log records architecture decisions required at project baseline, cross-docu
 - **Status:** PROPOSED — PRE-PHASE 1
 - **Context:** `npm 10.9.2` (Node v22.17.0) and `pip 26.3` (Python 3.12.6) are available; `pnpm` and `uv` are not installed.
 - **Recommendation:** Use standard Python `.venv` + `pyproject.toml` (with pinned lock/requirements) for backend/workers/engines, and `npm` with `package-lock.json` for `apps/web` unless the user prefers installing `pnpm` / `uv`.
+
+## ADR-014: Authoritative Phase 8 Colour Separation & Matching Rules (`SRS FR-SEP-001..011`)
+- **Status:** ADOPTED BASELINE (`Phase 8`, `SRS §4.5`, `TAD §7.4–7.5`, `ADR-012`)
+- **Decision:** Implement `engines/separation/` as a deterministic, request-independent binary mask generation (`MaskRepresentation.BINARY`, lossless grayscale `"L"` PNGs with pixel values `0` and `255`) and composite reconstruction engine supporting:
+  1. One aligned plate mask per **selected** entry (`is_selected = True`) in a **confirmed** palette (`is_confirmed = True`), matching immutable source dimensions `(width, height)` with uniform origin `(0, 0)`.
+  2. Explicit pixel-to-palette matching rule recorded on every `SeparationSet`:
+     - `"exact_rgb"`: assigns visible pixels cleanly on exact normalized RGB equality (or within optional CIE L\*a\*b\* tolerance cutoff `tolerance_delta_e > 0`, leaving unmatched edge/other pixels unassigned `0`).
+     - `"nearest_cielab"`: deterministically partitions all visible pixels to the closest selected entry in CIE L\*a\*b\* (`CIE76` Euclidean `argmin` with deterministic `sort_order` tie-breaking), optionally excluding pixels strictly exceeding `tolerance_delta_e`.
+  3. Configured alpha/background exclusion (`ignore_transparent`, `alpha_threshold`): pixels below `alpha_threshold` when enabled are masked `0` across all plates and transparent in composite reconstruction.
+  4. Revision non-overwriting: generating separations creates a fresh `Revision` (`revision_number = max + 1`) linked via `parent_revision_id` and stores newly keyed private blobs (`AssetType.PLATE_MASK`, `AssetType.COMPOSITE_PREVIEW`).
+  5. Strict scope exclusion (`ADR-012`, `OQ-PROD-09`): Phase 8 separation outputs generic aligned masks with **zero trapping, white underbase, halftone screening, RIP rules, or press polarity defaults**.
+
+## ADR-015: Phase 9 Plate Viewer, Affine Canvas & Non-Destructive Edit Architecture (`SRS FR-EDIT-001..015`)
+- **Status:** ADOPTED BASELINE (`Phase 9`, `SRS §4.6`, `TAD §8.1–8.4`, `ADR-011`)
+- **Decision:** Implement focused three-column prepress plate inspection and editing over the generated Phase 8 separation baseline:
+  1. **Unified Origin `(0, 0)` Affine Viewport Stage (`canvas-utils.ts`, `PlateEditorWorkspace`):** All composite, tinted plate, binary mask, source overlay, connected-region highlight, and capped-DPR live stroke preview layers render inside a single synchronized `transform-origin: 0 0` container (`translate3d(panX, panY, 0) scale(zoom)`), guaranteeing zero per-plate misalignment across Fit, `100%`, Zoom (`25%..1600%`), Pan, and pixel-grid inspection (`image-rendering: pixelated` at `>=200%`).
+  2. **Non-Destructive Working Drafts & Snapshot Replay (`engines/separation/editor.py`, `plate_editor_service.py`):** First edit on a generated baseline or saved/approved revision automatically forks an unlocked working draft `Revision` with its baseline ZIP snapshot bundle (`AssetType.EDIT_SNAPSHOT`), keeping baseline assets byte-identical. Supported edits (`brush`, `erase`, `fill`, `select_region` / `recolour_region`, `merge_plates`, `split_plate`, `rename_plate`, `update_swatch`) execute deterministically in Python, write sequential `EditOperation` history with periodic ZIP snapshots (`EDIT_SNAPSHOT_INTERVAL=5`), support bounded Undo/Redo replay, reload across refreshes, and commit cleanly via `save-revision` (`REVISION_SAVED`) or revert via `discard-draft`.
+  3. **Production-Sensitive Gating:** Geometry-altering morphological adjustments (`dilate`, `erode`, `open`, `close`) remain strictly disabled behind `ENABLE_PRODUCTION_SENSITIVE_PLATE_OPS=false` until factory tolerances are approved.

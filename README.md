@@ -78,6 +78,17 @@ Verify liveness:
 Invoke-RestMethod http://127.0.0.1:8000/api/v1/health
 ```
 
+### Supabase Authentication & Database Setup
+
+Textile Studio supports **Supabase** for PostgreSQL, Auth (`AUTH_PROVIDER=supabase`), and Storage:
+
+1. Copy `.env.example` to `.env` and fill in:
+   - `DATABASE_URL`: Supabase **Session Pooler** URI (port `5432`, `postgresql+psycopg://...?sslmode=require`).
+   - `AUTH_PROVIDER=supabase` (or `AUTH_PROVIDER=local` for offline local testing without Supabase).
+   - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and optionally `SUPABASE_JWT_SECRET` (if your Supabase project uses HS256 JWTs instead of JWKS).
+   - `AUTH_SECRET`: generate a random local secret (`python -c "import secrets; print(secrets.token_urlsafe(32))"`).
+2. Run `alembic upgrade head` (migration `20261127_0003` creates `auth_sessions`, `organization_invitations`, and enables PostgreSQL RLS on all `public` tables).
+
 ### Database Migrations & Development Seed
 
 Once `DATABASE_URL` is configured in `.env`, apply Alembic migrations from `apps/api`:
@@ -93,6 +104,14 @@ Optional development-only sample data (creates a demo organization, 5 role accou
 ```powershell
 Push-Location apps/api
 ..\..\.venv\Scripts\python.exe -m app.db.seed
+Pop-Location
+```
+
+Optional separate demo seed for explicitly `[Demo]`-labeled Phase 5 sample projects, jobs, and activity timeline entries (`APP_ENV=development` only):
+
+```powershell
+Push-Location apps/api
+..\..\.venv\Scripts\python.exe -m app.db.seed_demo
 Pop-Location
 ```
 

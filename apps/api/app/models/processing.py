@@ -203,6 +203,12 @@ class ProcessingRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("artwork_assets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -262,13 +268,37 @@ class Palette(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         index=True,
     )
+    source_asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("artwork_assets.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False, default="Extracted Palette")
     analysis_mode: Mapped[AnalysisMode] = mapped_column(
         str_enum(AnalysisMode, length=32),
         nullable=False,
         default=AnalysisMode.EXACT,
     )
+    algorithm_name: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="deterministic_exact_histogram"
+    )
+    algorithm_version: Mapped[str] = mapped_column(String(64), nullable=False, default="1.0.0")
+    settings_json: Mapped[dict[str, Any]] = mapped_column(JSONDict, nullable=False, default=dict)
+    source_checksum_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     target_colour_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ignore_transparent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     total_pixels: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    analyzed_pixels: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    transparent_pixels: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    unique_colour_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    confirmed_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     job: Mapped["Job"] = relationship(
         back_populates="palettes",

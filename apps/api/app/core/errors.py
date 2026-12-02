@@ -39,12 +39,14 @@ class AppError(Exception):
         code: str,
         message: str,
         details: dict[str, Any] | list[dict[str, Any]] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details
+        self.headers = headers
 
 
 class BadRequestError(AppError):
@@ -59,6 +61,28 @@ class BadRequestError(AppError):
         super().__init__(status_code=400, code=code, message=message, details=details)
 
 
+class UnauthorizedError(AppError):
+    """401 Unauthorized application error."""
+
+    def __init__(
+        self,
+        message: str = "Authentication is required.",
+        code: str = "UNAUTHORIZED",
+    ) -> None:
+        super().__init__(status_code=401, code=code, message=message)
+
+
+class ForbiddenError(AppError):
+    """403 Forbidden application error."""
+
+    def __init__(
+        self,
+        message: str = "You do not have permission to perform this action.",
+        code: str = "FORBIDDEN",
+    ) -> None:
+        super().__init__(status_code=403, code=code, message=message)
+
+
 class NotFoundError(AppError):
     """404 Not Found application error."""
 
@@ -68,6 +92,47 @@ class NotFoundError(AppError):
         code: str = "NOT_FOUND",
     ) -> None:
         super().__init__(status_code=404, code=code, message=message)
+
+
+class ConflictError(AppError):
+    """409 Conflict application error."""
+
+    def __init__(
+        self,
+        message: str = "Request conflicts with existing state.",
+        code: str = "CONFLICT",
+    ) -> None:
+        super().__init__(status_code=409, code=code, message=message)
+
+
+class PayloadTooLargeError(AppError):
+    """413 Payload Too Large application error."""
+
+    def __init__(
+        self,
+        message: str = "Uploaded file exceeds configured maximum size limit.",
+        code: str = "FILE_TOO_LARGE",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(status_code=413, code=code, message=message, details=details)
+
+
+class RateLimitError(AppError):
+    """429 Too Many Requests application error."""
+
+    def __init__(
+        self,
+        message: str = "Too many requests. Please try again later.",
+        code: str = "RATE_LIMIT_EXCEEDED",
+        retry_after_seconds: int = 60,
+    ) -> None:
+        super().__init__(
+            status_code=429,
+            code=code,
+            message=message,
+            details={"retry_after_seconds": retry_after_seconds},
+            headers={"Retry-After": str(retry_after_seconds)},
+        )
 
 
 class ServiceUnavailableError(AppError):
@@ -88,6 +153,7 @@ def _error_response(
     code: str,
     message: str,
     details: dict[str, Any] | list[dict[str, Any]] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     envelope = ApiErrorEnvelope(
         error=ApiErrorDetail(
@@ -97,7 +163,7 @@ def _error_response(
             details=details,
         )
     )
-    return JSONResponse(status_code=status_code, content=envelope.model_dump())
+    return JSONResponse(status_code=status_code, content=envelope.model_dump(), headers=headers)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -110,6 +176,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             code=exc.code,
             message=exc.message,
             details=exc.details,
+            headers=exc.headers,
         )
 
     @app.exception_handler(RequestValidationError)

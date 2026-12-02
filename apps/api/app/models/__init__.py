@@ -3,7 +3,9 @@
 from app.db.base import Base
 from app.models.audit import AuditEvent
 from app.models.identity import (
+    AuthSession,
     Organization,
+    OrganizationInvitation,
     OrganizationMembership,
     Role,
     RolePermission,
@@ -18,11 +20,13 @@ __all__ = [
     "Approval",
     "ArtworkAsset",
     "AuditEvent",
+    "AuthSession",
     "Base",
     "EditOperation",
     "Export",
     "Job",
     "Organization",
+    "OrganizationInvitation",
     "OrganizationMembership",
     "Palette",
     "PaletteEntry",

@@ -26,6 +26,7 @@ htmlcov/
 # Node / Next.js
 node_modules/
 apps/web/.next/
+apps/web/.next-dev/
 apps/web/out/
 apps/web/coverage/
 apps/web/next-env.d.ts
@@ -34,5 +35,7 @@ npm-debug.log*
 
 # Local runtime storage & temporary uploads
 storage/
+apps/api/storage/
+apps/api/.storage/
 tmp/
 *.log

@@ -72,8 +72,8 @@ erDiagram
 | `jobs` | `Job` (`workspace.py`) | `organization_id` | Composite FK `(organization_id, project_id)`; unique `(organization_id, id)` | `CASCADE` from project/org |
 | `artwork_assets` | `ArtworkAsset` (`workspace.py`) | `organization_id` | Composite FK `(organization_id, job_id)`; unique `(organization_id, storage_key)`; `file_size_bytes > 0`, `width/height > 0`, `length(checksum_sha256) = 64` | `CASCADE` from job unless `revisions.source_asset_id` restricts |
 | `revisions` | `Revision` (`processing.py`) | `organization_id` | Composite FK `(organization_id, job_id)`; unique `(job_id, revision_number)`; `revision_number >= 1` | `CASCADE` from job unless `exports` restricts |
-| `processing_runs` | `ProcessingRun` (`processing.py`) | `organization_id` | Composite FK `(organization_id, job_id)`; unique `(organization_id, task_type, idempotency_key)`; `progress_percent` `0..100`, `retry_count >= 0` | `CASCADE` from job; `SET NULL` on `revision_id` |
-| `palettes` | `Palette` (`processing.py`) | `organization_id` | Composite FK `(organization_id, job_id)`; `target_colour_count >= 1`, `total_pixels >= 0` | `CASCADE` from job |
+| `processing_runs` | `ProcessingRun` (`processing.py`) | `organization_id` | Composite FK `(organization_id, job_id)`; unique `(organization_id, task_type, idempotency_key)`; `progress_percent` `0..100`, `retry_count >= 0`; `source_asset_id` | `CASCADE` from job; `SET NULL` on `revision_id` / `source_asset_id` |
+| `palettes` | `Palette` (`processing.py`) | `organization_id` | Composite FK `(organization_id, job_id)`; `name`, `algorithm_name`, `algorithm_version`, `settings_json`, `source_checksum_sha256`, `target_colour_count >= 1`, `total_pixels`/`analyzed_pixels`/`transparent_pixels`, `is_confirmed` | `CASCADE` from job; `SET NULL` on `source_asset_id`/`confirmed_by_id` |
 | `palette_entries` | `PaletteEntry` (`processing.py`) | `organization_id` | Composite FK `(organization_id, palette_id)`; unique `(palette_id, entry_key)`; RGB `0..255`, `coverage_percent` `0..100` | `CASCADE` from palette |
 | `separation_sets` | `SeparationSet` (`separation.py`) | `organization_id` | Composite FKs `(organization_id, job_id)` & `(organization_id, revision_id)`; `canvas_width > 0`, `canvas_height > 0` | `CASCADE` from job/revision |
 | `plates` | `Plate` (`separation.py`) | `organization_id` | Composite FK `(organization_id, separation_set_id)`; `canvas_width > 0`, `canvas_height > 0`, RGB `0..255`; index `(separation_set_id, sort_order)` | `CASCADE` from separation set |
@@ -90,6 +90,11 @@ erDiagram
 ### 4.1 Migration Revisions
 1. `20261127_0001_initial_schema.py` — Creates all 19 tables, indexes, unique keys, check constraints, and composite tenant foreign keys.
 2. `20261127_0002_seed_role_catalog.py` — Inserts the 5 system RBAC roles (`owner_admin`, `designer`, `prepress_operator`, `reviewer_approver`, `viewer`) and their baseline `role_permissions` using deterministic UUIDv5 IDs (fully reversible on `downgrade`).
+3. `20261127_0003_auth_sessions_invitations_rls.py` — Adds `auth_sessions`, `organization_invitations`, and PostgreSQL Row-Level Security policies across organization-scoped tables.
+4. `20261128_0004_projects_jobs_activity.py` — Adds `jobs.notes`, `jobs.assigned_to_id` (`users.id`, `ON DELETE SET NULL`), and project/job `AuditAction` enum check values (`project_created`, `project_updated`, `project_archived`, `project_restored`, `project_deleted`, `job_created`, `job_updated`, `job_status_changed`, `job_deleted`).
+5. `20261128_0005_artwork_preview_and_status.py` — Adds `artwork_assets.preview_asset_id`, `preview_status` (`PreviewStatus`), `preview_error`, `is_active`, plus `source_preview` (`AssetType`) and `artwork_replaced` / `artwork_removed` / `artwork_preview_regenerated` (`AuditAction`) check values.
+6. `20261128_0006_palette_metadata_and_analysis_audit.py` — Adds `processing_runs.source_asset_id`, `palettes.{name, source_asset_id, algorithm_name, algorithm_version, settings_json, source_checksum_sha256, ignore_transparent, analyzed_pixels, transparent_pixels, unique_colour_count, is_confirmed, confirmed_at, confirmed_by_id}`, and Phase 7 analysis/palette `AuditAction` enum check values.
+7. `20261128_0007_artwork_embedded_metadata.py` — Adds `artwork_assets.embedded_metadata_json` (`JSONB`/`JSON`, defaulting `{}`) for sanitized EXIF/ICC/container metadata extracted safely during intake.
 
 ### 4.2 Running Migrations (from `apps/api`)
 ```powershell
@@ -103,14 +108,16 @@ erDiagram
 ..\..\.venv\Scripts\alembic.exe downgrade -1
 ```
 
-### 4.3 Development-Only Seed Command
-`python -m app.db.seed` creates an idempotent demo organization (`textile-studio-demo`), 5 demo role accounts, and a sample draft project/job/revision.
+### 4.3 Development-Only Seed Commands
+- `python -m app.db.seed` creates an idempotent demo organization (`textile-studio-demo`), 5 demo role accounts, and a baseline project/job/revision.
+- `python -m app.db.seed_demo` adds explicitly `[Demo]`-labeled Phase 5 projects, jobs across workflow statuses, and activity entries (`--org-slug <slug>` optional).
 
-- **Guardrail:** Refuses execution unless `APP_ENV=development` (raises `PermissionError` in `seed_development_workspace` and exits non-zero in CLI). Never runs automatically on app startup or inside migrations.
+- **Guardrail:** Both commands refuse execution unless `APP_ENV=development` (raise `PermissionError` / exit non-zero). Never run automatically on app startup or inside migrations.
 
 ```powershell
 Push-Location apps/api
 ..\..\.venv\Scripts\python.exe -m app.db.seed
+..\..\.venv\Scripts\python.exe -m app.db.seed_demo
 Pop-Location
 ```
 
