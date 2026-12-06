@@ -6,8 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image, ImageCms
-
 from engines.separation import (
     SEPARATION_ALGORITHM_NAME,
     SEPARATION_ALGORITHM_VERSION,
@@ -19,6 +17,7 @@ from engines.separation import (
     reconstruct_composite_from_mask_pngs,
     render_tinted_plate_preview_from_mask_png,
 )
+from PIL import Image, ImageCms
 
 
 def _decode_png_gray(png_bytes: bytes) -> np.ndarray:

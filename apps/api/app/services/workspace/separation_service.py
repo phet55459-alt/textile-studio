@@ -4,6 +4,20 @@ import logging
 import uuid
 from typing import Any, Literal, cast
 
+from engines.palette.quantizer import StructuralRegionProvider
+from engines.palette.validator import validation_report_to_dict
+from engines.separation import (
+    SEPARATION_ALGORITHM_NAME,
+    SEPARATION_ALGORITHM_VERSION,
+    CompositeMaskLayer,
+    MatchingRule,
+    SeparationCancelledError,
+    SeparationEngineError,
+    SeparationPaletteEntry,
+    generate_separation_plates_from_file,
+    reconstruct_composite_from_mask_pngs,
+    render_tinted_plate_preview_from_mask_png,
+)
 from fastapi import BackgroundTasks
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
@@ -41,19 +55,7 @@ from app.schemas.workspace import ArtworkAssetRead
 from app.services.audit import record_audit_event
 from app.services.storage.backend import PrivateStorageBackend, build_private_storage_key
 from app.services.tasks.dispatcher import TaskDispatcher
-from engines.palette.validator import validation_report_to_dict
-from engines.separation import (
-    SEPARATION_ALGORITHM_NAME,
-    SEPARATION_ALGORITHM_VERSION,
-    CompositeMaskLayer,
-    MatchingRule,
-    SeparationCancelledError,
-    SeparationEngineError,
-    SeparationPaletteEntry,
-    generate_separation_plates_from_file,
-    reconstruct_composite_from_mask_pngs,
-    render_tinted_plate_preview_from_mask_png,
-)
+from app.services.tasks.reconciliation import reconcile_stale_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +67,10 @@ def get_separation_config(settings: Settings) -> SeparationConfigRead:
         default_alpha_threshold=settings.analysis_alpha_threshold,
         max_image_pixels=settings.max_image_pixels,
         max_image_dimension_px=settings.max_image_dimension_px,
-        supported_mask_representation=MaskRepresentation.BINARY,
+        supported_mask_representation=MaskRepresentation.GRAYSCALE,
+        supported_mask_representations=[MaskRepresentation.BINARY, MaskRepresentation.GRAYSCALE],
+        supported_min_speckle_px=[0, 2, 4, 8],
+        default_min_speckle_px=2,
         limits_provisional=True,
         max_brush_size_px=settings.edit_max_brush_size_px,
         max_morph_radius_px=settings.edit_max_morph_radius_px,
@@ -360,6 +365,13 @@ def get_job_separation_state(
 ) -> JobSeparationStateRead:
     """Hydrate separation runs, revision history, active separation set, and config."""
     job = _get_scoped_job(db, organization_id=tenant.organization.id, job_id=job_id)
+    reconcile_stale_tasks(
+        db,
+        organization_id=tenant.organization.id,
+        timeout_seconds=settings.stale_task_timeout_seconds,
+        job_id=job.id,
+        task_type=ProcessingTaskType.GENERATE_SEPARATIONS,
+    )
     source_asset = _resolve_active_source_asset(db, organization_id=tenant.organization.id, job=job)
 
     confirmed_palette = db.scalar(
@@ -418,6 +430,9 @@ def get_job_separation_state(
         job_id=job.id,
         source_asset=ArtworkAssetRead.model_validate(source_asset) if source_asset else None,
         confirmed_palette_id=confirmed_palette.id if confirmed_palette else None,
+        confirmed_palette_analysis_mode=(
+            confirmed_palette.analysis_mode if confirmed_palette else None
+        ),
         latest_run=ProcessingRunRead.model_validate(recent_runs[0]) if recent_runs else None,
         recent_runs=[ProcessingRunRead.model_validate(item) for item in recent_runs],
         active_separation_set=_serialize_separation_set(active_set) if active_set else None,
@@ -521,12 +536,29 @@ def start_job_separation(
         else default_alpha_thresh
     )
 
+    if matching_rule == "exact_rgb":
+        mask_representation = MaskRepresentation.BINARY
+        min_speckle_px = 0
+    else:
+        mask_representation = (
+            payload.mask_representation
+            if payload.mask_representation is not None
+            else (
+                MaskRepresentation.GRAYSCALE
+                if confirmed_palette.analysis_mode == AnalysisMode.QUANTIZED
+                else MaskRepresentation.BINARY
+            )
+        )
+        min_speckle_px = int(payload.min_speckle_px) if payload.min_speckle_px is not None else 2
+
     run_settings: dict[str, Any] = {
         "palette_id": str(confirmed_palette.id),
         "palette_name": confirmed_palette.name,
         "source_asset_id": str(source_asset.id),
         "source_checksum_sha256": source_asset.checksum_sha256,
         "matching_rule": matching_rule,
+        "mask_representation": mask_representation.value,
+        "min_speckle_px": min_speckle_px,
         "tolerance_delta_e": payload.tolerance_delta_e,
         "ignore_transparent": ignore_transparent,
         "alpha_threshold": alpha_threshold,
@@ -562,6 +594,8 @@ def start_job_separation(
             "job_id": str(job.id),
             "palette_id": str(confirmed_palette.id),
             "matching_rule": matching_rule,
+            "mask_representation": mask_representation.value,
+            "min_speckle_px": min_speckle_px,
             "selected_entry_count": run_settings["selected_entry_count"],
         },
     )
@@ -723,6 +757,12 @@ def execute_separation_run(
                 run_settings.get("alpha_threshold", settings.analysis_alpha_threshold)
             )
 
+            rev_settings = {
+                **dict(run_settings),
+                "change_type": "separation_generated",
+                "change_summary": f"Generated {matching_rule} separation plates",
+                "palette_id": str(confirmed_palette.id),
+            }
             revision = Revision(
                 id=uuid.uuid4(),
                 organization_id=run.organization_id,
@@ -734,7 +774,7 @@ def execute_separation_run(
                 status=RevisionStatus.DRAFT,
                 algorithm_name=SEPARATION_ALGORITHM_NAME,
                 algorithm_version=SEPARATION_ALGORITHM_VERSION,
-                settings_json=run_settings,
+                settings_json=rev_settings,
                 created_by_id=run.created_by_id,
             )
 
@@ -760,6 +800,24 @@ def execute_separation_run(
                     )
                     return current_status == ProcessingStatus.CANCELLED
 
+            mask_repr_str = str(run_settings.get("mask_representation", "binary"))
+            mask_repr_mode: Literal["binary", "grayscale"] = (
+                "grayscale"
+                if (
+                    matching_rule == "nearest_cielab"
+                    and mask_repr_str == MaskRepresentation.GRAYSCALE.value
+                )
+                else "binary"
+            )
+            raw_min_speckle = run_settings.get("min_speckle_px")
+            min_speckle_arg = (
+                0
+                if matching_rule == "exact_rgb"
+                else (int(raw_min_speckle) if raw_min_speckle is not None else None)
+            )
+            region_provider = (
+                StructuralRegionProvider() if matching_rule == "nearest_cielab" else None
+            )
             with storage.open_local_copy(source_asset.storage_key) as local_path:
                 sep_result = generate_separation_plates_from_file(
                     local_path,
@@ -769,6 +827,9 @@ def execute_separation_run(
                     ignore_transparent=ignore_transparent,
                     ignore_border_background=ignore_border_background,
                     alpha_threshold=alpha_threshold,
+                    mask_representation=mask_repr_mode,
+                    min_speckle_px=min_speckle_arg,
+                    region_provider=region_provider,
                     source_revision_id=str(revision.id),
                     max_image_pixels=settings.max_image_pixels,
                     max_image_dimension_px=settings.max_image_dimension_px,
@@ -823,6 +884,8 @@ def execute_separation_run(
 
             sep_set_settings: dict[str, Any] = {
                 **run_settings,
+                "mask_representation": sep_result.mask_representation,
+                "min_speckle_px": sep_result.min_speckle_px,
                 "origin": "separation_run",
                 "is_working_draft": False,
                 "has_unsaved_edits": False,
@@ -850,7 +913,11 @@ def execute_separation_run(
                 canvas_height=sep_result.canvas_height,
                 origin_x=sep_result.origin_x,
                 origin_y=sep_result.origin_y,
-                mask_representation=MaskRepresentation.BINARY,
+                mask_representation=(
+                    MaskRepresentation.GRAYSCALE
+                    if sep_result.mask_representation == "grayscale"
+                    else MaskRepresentation.BINARY
+                ),
                 algorithm_name=sep_result.algorithm_name,
                 algorithm_version=sep_result.algorithm_version,
                 settings_json=sep_set_settings,
@@ -927,6 +994,8 @@ def execute_separation_run(
                         "source_asset_id": str(source_asset.id),
                         "source_checksum_sha256": source_asset.checksum_sha256,
                         "matching_rule": matching_rule,
+                        "mask_representation": sep_result.mask_representation,
+                        "min_speckle_px": sep_result.min_speckle_px,
                         "tolerance_delta_e": tolerance_delta_e,
                     },
                 )
@@ -939,6 +1008,13 @@ def execute_separation_run(
                     message="Separation run was cancelled prior to finalizing plates.",
                 )
 
+            revision.settings_json = {
+                **dict(revision.settings_json or {}),
+                "change_summary": (
+                    f"Generated {len(sep_result.plates)} separation plates ({matching_rule})"
+                ),
+                "separation_set_id": str(sep_set.id),
+            }
             job.current_revision_id = revision.id
             run.revision_id = revision.id
             run.status = ProcessingStatus.SUCCEEDED
@@ -1051,6 +1127,13 @@ def retry_separation_run(
 ) -> ProcessingRunRead:
     """Retry a failed or cancelled separation run safely preserving prior artifacts."""
     job = _get_scoped_job(db, organization_id=tenant.organization.id, job_id=job_id)
+    reconcile_stale_tasks(
+        db,
+        organization_id=tenant.organization.id,
+        timeout_seconds=settings.stale_task_timeout_seconds,
+        job_id=job.id,
+        task_type=ProcessingTaskType.GENERATE_SEPARATIONS,
+    )
     run = _get_scoped_run(db, organization_id=tenant.organization.id, job_id=job.id, run_id=run_id)
     if run.status not in (ProcessingStatus.FAILED, ProcessingStatus.CANCELLED):
         raise ConflictError(

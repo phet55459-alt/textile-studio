@@ -2,7 +2,7 @@
 
 import math
 import warnings
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import cv2
 import numpy as np
@@ -177,7 +177,7 @@ def assign_pixels_ciede2000(
             min_de[start:end] = de_mat[np.arange(end - start), best]
         return assignments, min_de
 
-    top_m = min(k_centroids, 4)
+    top_m = min(k_centroids, 8)
     chunk_size = 12288
     for start in range(0, n_colors, chunk_size):
         end = min(start + chunk_size, n_colors)
@@ -197,6 +197,431 @@ def assign_pixels_ciede2000(
         min_de[start:end] = cand_de[row_arange, local_best]
 
     return assignments, min_de
+
+
+def fast_ciede2000_top_k(
+    src_lab: NDArray[np.float64],
+    pal_lab: NDArray[np.float64],
+    *,
+    top_k: int = 3,
+    pre_candidates: int = 8,
+) -> tuple[NDArray[np.int32], NDArray[np.float64]]:
+    """
+    Fast deterministic hierarchical top-k CIEDE2000 lookup:
+    shortlists `pre_candidates` nearest entries in CIE76 L*a*b* and reranks via exact CIEDE2000.
+    """
+    import warnings
+
+    n_u = int(src_lab.shape[0])
+    k_cnt = int(pal_lab.shape[0])
+    keep_k = min(max(1, int(top_k)), k_cnt)
+    if n_u == 0 or k_cnt == 0:
+        return np.empty((0, keep_k), dtype=np.int32), np.empty((0, keep_k), dtype=np.float64)
+
+    if k_cnt <= pre_candidates or (n_u * k_cnt) <= 120_000:
+        de_mat = ciede2000_distance_matrix(src_lab, pal_lab)
+        order = np.argsort(de_mat, axis=1)[:, :keep_k]
+        rows = np.arange(n_u)[:, None]
+        return order.astype(np.int32), de_mat[rows, order]
+
+    m_pre = min(k_cnt, max(keep_k, int(pre_candidates)))
+    cand_idx = np.empty((n_u, m_pre), dtype=np.int32)
+    chunk = 32768
+    for s in range(0, n_u, chunk):
+        e = min(n_u, s + chunk)
+        diff = src_lab[s:e, None, :] - pal_lab[None, :, :]
+        d2 = np.sum(diff * diff, axis=2)
+        part = np.argpartition(d2, m_pre - 1, axis=1)[:, :m_pre]
+        part.sort(axis=1)
+        cand_idx[s:e] = part.astype(np.int32)
+
+    cand_de = np.empty((n_u, m_pre), dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for s in range(0, n_u, 16384):
+            e = min(n_u, s + 16384)
+            cand_labs = pal_lab[cand_idx[s:e]]
+            cand_de[s:e] = np.asarray(
+                colour.delta_E(src_lab[s:e, None, :], cand_labs, method="CIE 2000"),
+                dtype=np.float64,
+            )
+
+    local_order = np.argsort(cand_de, axis=1)[:, :keep_k]
+    rows = np.arange(n_u)[:, None]
+    return cand_idx[rows, local_order], cand_de[rows, local_order]
+
+
+class RegionGuidanceProvider(Protocol):
+    """
+    Extensible region segmentation interface (support-only, never generative redrawing).
+
+    Implementations may wrap classical CV graph segmentation or external AI vision
+    encoders (e.g. SAM2 / semantic masks) to supply spatial object/motif region labels.
+    """
+
+    def segment_regions(
+        self,
+        rgb: NDArray[np.uint8],
+        visible_mask: NDArray[np.bool_],
+    ) -> NDArray[np.int32]:
+        """Return integer region IDs matching `(H, W)` with `-1` outside visible areas."""
+        ...
+
+
+class StructuralRegionProvider:
+    """Zero-dependency CV Felzenszwalb superpixel/region proposal provider."""
+
+    def __init__(self, *, max_proxy_dim: int = 480, scale: float = 85.0) -> None:
+        self.max_proxy_dim = max_proxy_dim
+        self.scale = scale
+
+    def segment_regions(
+        self,
+        rgb: NDArray[np.uint8],
+        visible_mask: NDArray[np.bool_],
+    ) -> NDArray[np.int32]:
+        import cv2
+        from skimage.segmentation import felzenszwalb
+
+        h, w = rgb.shape[:2]
+        if h < 16 or w < 16 or not np.any(visible_mask):
+            return np.where(visible_mask, 0, -1).astype(np.int32)
+
+        clean = sanitize_transparent_rgb(rgb, visible_mask)
+        longest = max(h, w)
+        if longest > self.max_proxy_dim:
+            sc = float(self.max_proxy_dim) / float(longest)
+            pw, ph = max(16, round(w * sc)), max(16, round(h * sc))
+            small = np.asarray(
+                cv2.resize(clean, (pw, ph), interpolation=cv2.INTER_AREA),
+                dtype=np.uint8,
+            )
+        else:
+            pw, ph = w, h
+            small = clean
+
+        seg_small = felzenszwalb(
+            small,
+            scale=self.scale,
+            sigma=0.6,
+            min_size=max(24, (pw * ph) // 320),
+        ).astype(np.int32)
+        if (pw, ph) != (w, h):
+            seg = cv2.resize(seg_small, (w, h), interpolation=cv2.INTER_NEAREST).astype(np.int32)
+        else:
+            seg = seg_small
+        return np.where(visible_mask, seg, -1).astype(np.int32)
+
+
+def compute_fullres_structure_maps(
+    rgb: NDArray[np.uint8],
+    visible_mask: NDArray[np.bool_],
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """
+    Compute full-resolution 3x3 colour range and multi-scale BlackHat/TopHat thin-vein ridges.
+
+    Preserves 1-2 px dark petal veins, metallic highlights, and fine outlines without proxy blur.
+    """
+    import cv2
+
+    clean = sanitize_transparent_rgb(rgb, visible_mask)
+    gray = cv2.cvtColor(clean, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    dil = cv2.dilate(clean, k3)
+    ero = cv2.erode(clean, k3)
+    local_range = np.max(dil - ero, axis=2).astype(np.float32)
+
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    blackhat = np.maximum(
+        cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, k5),
+        cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, k9),
+    )
+    tophat = np.maximum(
+        cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, k5),
+        cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, k9),
+    )
+    thin_stroke = np.maximum(blackhat, tophat)
+    return local_range, thin_stroke
+
+
+def estimate_perceptual_target_count(
+    unique_rgb: NDArray[np.uint8],
+    counts: NDArray[np.int64],
+    *,
+    min_colours: int = 8,
+    max_colours: int = 32,
+) -> int:
+    """
+    Estimate perceptual plate budget for complex multi-colour artworks without hitting
+    arbitrary low limits, adapting smoothly from spot motifs up to rich florals/gradients.
+    """
+    n_uniq = len(unique_rgb)
+    if n_uniq <= max_colours:
+        return max(1, n_uniq)
+    raw_est = round(math.sqrt(float(n_uniq)) * 0.45)
+    return max(min_colours, min(max_colours, raw_est))
+
+
+def extract_structure_aware_palette(
+    rgb: NDArray[np.uint8],
+    visible_mask: NDArray[np.bool_],
+    *,
+    target_colour_count: int,
+    locked_colours: list[tuple[int, int, int]] | None = None,
+    foreground_mask: NDArray[np.bool_] | None = None,
+    region_provider: RegionGuidanceProvider | None = None,
+) -> list[tuple[tuple[int, int, int], int]]:
+    """
+    Structure-aware deterministic palette extractor in CIE L*a*b* / CIEDE2000.
+
+    Combines full-resolution flat-interior purity, multi-scale BlackHat/TopHat thin-vein
+    protection, optional structural/AI region seeds, balanced seeding without dark/neutral
+    starvation, weighted Lloyd convergence, density-mode snapping, and residual peak reclaim.
+    """
+    if target_colour_count < 1:
+        raise ValueError("target_colour_count must be >= 1.")
+
+    active_mask = visible_mask & foreground_mask if foreground_mask is not None else visible_mask
+    if not np.any(active_mask):
+        active_mask = visible_mask
+    if not np.any(active_mask):
+        return []
+
+    dedup_locked: list[tuple[int, int, int]] = []
+    seen_locked: set[tuple[int, int, int]] = set()
+    for c in locked_colours or []:
+        norm = (int(c[0]), int(c[1]), int(c[2]))
+        if norm not in seen_locked:
+            seen_locked.add(norm)
+            dedup_locked.append(norm)
+    if len(dedup_locked) > target_colour_count:
+        raise ValueError(
+            f"target_colour_count ({target_colour_count}) cannot be less than "
+            f"locked colour count ({len(dedup_locked)})."
+        )
+
+    vis_rgb_all = rgb[visible_mask]
+    vis_packed_all = _pack_rgb(vis_rgb_all)
+    all_uniq_packed, all_counts = np.unique(vis_packed_all, return_counts=True)
+    all_uniq_rgb = np.stack(
+        [
+            ((all_uniq_packed >> 16) & 0xFF).astype(np.uint8),
+            ((all_uniq_packed >> 8) & 0xFF).astype(np.uint8),
+            (all_uniq_packed & 0xFF).astype(np.uint8),
+        ],
+        axis=1,
+    )
+
+    if len(all_uniq_rgb) <= (target_colour_count - len(dedup_locked)) and not dedup_locked:
+        order_u = np.lexsort((all_uniq_packed, -all_counts))
+        return [
+            (
+                (int(all_uniq_rgb[i, 0]), int(all_uniq_rgb[i, 1]), int(all_uniq_rgb[i, 2])),
+                int(all_counts[i]),
+            )
+            for i in order_u
+        ]
+
+    act_rgb = rgb[active_mask]
+    local_range, thin_stroke = compute_fullres_structure_maps(rgb, active_mask)
+    v_range = local_range[active_mask]
+    v_stroke = thin_stroke[active_mask]
+
+    is_flat = v_range <= 4.0
+    is_vein = (~is_flat) & (v_stroke >= 14.0)
+    is_aa = (v_range > 10.0) & (~is_vein)
+
+    w_px = np.ones(len(act_rgb), dtype=np.float32)
+    w_px[is_flat] = 2.6
+    w_px[is_vein] = 5.5
+    w_px[is_aa] = 0.08
+
+    if region_provider is not None:
+        reg_map = region_provider.segment_regions(rgb, active_mask)
+        reg_vis = reg_map[active_mask]
+        if reg_vis.size > 0 and int(np.max(reg_vis)) > 0:
+            # Slightly boost pixels sitting inside coherent segmented regions
+            w_px = np.where(reg_vis >= 0, w_px * 1.15, w_px)
+
+    packed = _pack_rgb(act_rgb)
+    uniq_packed, inv, counts = np.unique(packed, return_inverse=True, return_counts=True)
+    uniq_rgb = np.stack(
+        [
+            ((uniq_packed >> 16) & 0xFF).astype(np.uint8),
+            ((uniq_packed >> 8) & 0xFF).astype(np.uint8),
+            (uniq_packed & 0xFF).astype(np.uint8),
+        ],
+        axis=1,
+    )
+    w_sum = np.bincount(inv, weights=w_px, minlength=len(uniq_packed)).astype(np.float64)
+    flat_counts = np.bincount(inv, weights=is_flat.astype(np.float64), minlength=len(uniq_packed))
+    vein_counts = np.bincount(inv, weights=is_vein.astype(np.float64), minlength=len(uniq_packed))
+
+    if len(uniq_rgb) > 4096:
+        q_rgb = (uniq_rgb >> 3).astype(np.uint32)
+        q_key = (q_rgb[:, 0] << 10) | (q_rgb[:, 1] << 5) | q_rgb[:, 2]
+        _, q_inv = np.unique(q_key, return_inverse=True)
+        n_q = int(q_inv.max()) + 1
+        bc = np.bincount(q_inv, weights=counts, minlength=n_q)
+        bw = np.bincount(q_inv, weights=w_sum, minlength=n_q)
+        bf = np.bincount(q_inv, weights=flat_counts, minlength=n_q)
+        bv = np.bincount(q_inv, weights=vein_counts, minlength=n_q)
+        denom_bw = np.maximum(bw, 1e-6)
+        br = np.bincount(q_inv, weights=uniq_rgb[:, 0] * w_sum, minlength=n_q) / denom_bw
+        bg = np.bincount(q_inv, weights=uniq_rgb[:, 1] * w_sum, minlength=n_q) / denom_bw
+        bb = np.bincount(q_inv, weights=uniq_rgb[:, 2] * w_sum, minlength=n_q) / denom_bw
+        work_rgb = np.clip(np.rint(np.stack([br, bg, bb], axis=1)), 0, 255).astype(np.uint8)
+        work_w, work_counts, work_pure = bw, bc, bf + bv
+    else:
+        work_rgb = uniq_rgb
+        work_w, work_counts, work_pure = w_sum, counts.astype(np.float64), flat_counts + vein_counts
+
+    work_packed = _pack_rgb(work_rgb)
+    order = np.lexsort((work_packed, -work_w))
+    work_rgb = work_rgb[order]
+    work_w = work_w[order]
+    work_counts = work_counts[order]
+    work_pure = work_pure[order]
+    work_lab = srgb_to_lab(work_rgb)
+
+    total_px = float(np.sum(work_counts)) or 1.0
+    purity = work_pure / np.maximum(work_counts, 1.0)
+    seed_mask = (purity >= 0.25) | (work_counts >= 0.008 * total_px)
+    if int(np.count_nonzero(seed_mask)) < target_colour_count:
+        seed_mask = np.ones(len(work_lab), dtype=np.bool_)
+
+    seed_lab = work_lab[seed_mask]
+    seed_w = work_w[seed_mask]
+    s_chroma = np.hypot(seed_lab[:, 1], seed_lab[:, 2])
+    seed_score_w = np.power(np.maximum(seed_w, 1.0), 0.35) * (1.0 + 0.045 * s_chroma)
+
+    centroids: list[NDArray[np.float64]] = []
+    if dedup_locked:
+        locked_lab = srgb_to_lab(np.array(dedup_locked, dtype=np.uint8))
+        for row_l in locked_lab:
+            centroids.append(row_l.copy())
+        diffs0 = seed_lab[:, None, :] - locked_lab[None, :, :]
+        min_d2 = np.min(np.sum(diffs0 * diffs0, axis=2), axis=1)
+    else:
+        centroids.append(seed_lab[0].copy())
+        diffs0 = seed_lab - centroids[0][None, :]
+        min_d2 = np.sum(diffs0 * diffs0, axis=1)
+
+    while len(centroids) < min(target_colour_count, len(seed_lab) + len(dedup_locked)):
+        if seed_lab.shape[0] == 0:
+            break
+        idx = int(np.argmax(min_d2 * seed_score_w))
+        if float(min_d2[idx]) <= 0.0 and len(centroids) >= len(dedup_locked) + 1:
+            break
+        c_new = seed_lab[idx].copy()
+        centroids.append(c_new)
+        nd = seed_lab - c_new[None, :]
+        min_d2 = np.minimum(min_d2, np.sum(nd * nd, axis=1))
+
+    cent_arr = np.vstack(centroids)
+    n_locked = len(dedup_locked)
+
+    train_w = np.power(np.maximum(work_w, 0.1), 0.72) * np.where(purity >= 0.20, 2.0, 0.35)
+    for _ in range(18):
+        diffs_k = work_lab[:, None, :] - cent_arr[None, :, :]
+        assign = np.argmin(np.sum(diffs_k * diffs_k, axis=2), axis=1)
+        changed = False
+        for k_i in range(n_locked, len(cent_arr)):
+            m = assign == k_i
+            if np.any(m):
+                wk = train_w[m]
+                denom = float(np.sum(wk))
+                if denom > 0.0:
+                    nxt = np.sum(work_lab[m] * wk[:, None], axis=0) / denom
+                    if float(np.sum((nxt - cent_arr[k_i]) ** 2)) > 0.02:
+                        cent_arr[k_i] = nxt
+                        changed = True
+        if not changed:
+            break
+
+    final_rgbs: list[tuple[int, int, int]] = list(dedup_locked)
+    diffs_f = work_lab[:, None, :] - cent_arr[None, :, :]
+    assign_f = np.argmin(np.sum(diffs_f * diffs_f, axis=2), axis=1)
+    cent_u8 = lab_to_srgb_u8(cent_arr)
+    for k_i in range(n_locked, len(cent_arr)):
+        m = assign_f == k_i
+        if np.any(m):
+            m_pure = work_pure[m]
+            m_cnt = work_counts[m]
+            m_rgb = work_rgb[m]
+            tot_m = float(np.sum(m_cnt))
+            best_p = int(np.argmax(m_pure * 2.0 + m_cnt * 0.2))
+            if m_pure[best_p] >= max(8.0, 0.18 * tot_m):
+                r, g, b = m_rgb[best_p]
+                final_rgbs.append((int(r), int(g), int(b)))
+                continue
+        final_rgbs.append((int(cent_u8[k_i, 0]), int(cent_u8[k_i, 1]), int(cent_u8[k_i, 2])))
+
+    # Residual error reclaim: recover dropped fine veins / rare accents (>11 DE00)
+    if len(final_rgbs) > n_locked + 1:
+        pal_u8_chk = np.array(final_rgbs, dtype=np.uint8)
+        pal_lab_chk = srgb_to_lab(pal_u8_chk)
+        _, cur_de_arr = fast_ciede2000_top_k(work_lab, pal_lab_chk, top_k=1)
+        cur_de = cur_de_arr[:, 0]
+        reclaim_candidates = (work_pure >= 10.0) & (cur_de >= 11.0)
+        if np.any(reclaim_candidates):
+            r_scores = np.where(
+                reclaim_candidates,
+                cur_de * np.power(np.maximum(work_pure, 1.0), 0.35),
+                0.0,
+            )
+            de_mat = ciede2000_distance_matrix(pal_lab_chk, pal_lab_chk)
+            np.fill_diagonal(de_mat, 999.0)
+            nn_de = np.min(de_mat, axis=1)
+            unlocked_nn = nn_de[n_locked:]
+            if len(unlocked_nn) > 0 and float(np.min(unlocked_nn)) < 4.5:
+                sac_idx = n_locked + int(np.argmin(unlocked_nn))
+                best_rec = int(np.argmax(r_scores))
+                r, g, b = work_rgb[best_rec]
+                cand_rec = (int(r), int(g), int(b))
+                if cand_rec not in final_rgbs:
+                    final_rgbs[sac_idx] = cand_rec
+
+    dedup: list[tuple[int, int, int]] = []
+    seen_out: set[tuple[int, int, int]] = set()
+    for c in final_rgbs:
+        if c not in seen_out:
+            seen_out.add(c)
+            dedup.append(c)
+
+    # Backfill if exact dedup dropped any slot and distinct source colours remain
+    target_cap = min(target_colour_count, len(all_uniq_rgb))
+    if len(dedup) < target_cap:
+        for i_u in np.argsort(-all_counts):
+            cand_u = (
+                int(all_uniq_rgb[i_u, 0]),
+                int(all_uniq_rgb[i_u, 1]),
+                int(all_uniq_rgb[i_u, 2]),
+            )
+            if cand_u not in seen_out:
+                seen_out.add(cand_u)
+                dedup.append(cand_u)
+                if len(dedup) >= target_cap:
+                    break
+
+    if not dedup:
+        return []
+
+    final_u8 = np.array(dedup, dtype=np.uint8)
+    final_lab = srgb_to_lab(final_u8)
+    all_uniq_lab = srgb_to_lab(all_uniq_rgb)
+    nn_idx, _ = fast_ciede2000_top_k(all_uniq_lab, final_lab, top_k=1)
+    pixel_mass = np.bincount(nn_idx[:, 0], weights=all_counts, minlength=len(dedup))
+
+    # Keep locked colours in place; sort unlocked descending by pixel coverage for layer order.
+    locked_items = [(dedup[i], int(pixel_mass[i])) for i in range(min(n_locked, len(dedup)))]
+    unlocked_indices = sorted(
+        range(n_locked, len(dedup)),
+        key=lambda i: (-int(pixel_mass[i]), dedup[i]),
+    )
+    unlocked_items = [(dedup[i], int(pixel_mass[i])) for i in unlocked_indices]
+    return locked_items + unlocked_items
 
 
 def _assign_chunks_lab(

@@ -9,14 +9,6 @@ from pathlib import Path
 
 import numpy as np
 import pyvips  # type: ignore[import-untyped]
-from app.core.config import Settings
-from app.services.workspace.artwork_inspector import (
-    generate_thumbnail_png_bytes,
-    inspect_artwork_file,
-)
-from PIL import Image, ImageDraw
-from sqlalchemy.engine.url import make_url
-
 from engines.palette import (
     ExtractedColourSwatch,
     PaletteAnalysisResult,
@@ -32,6 +24,14 @@ from engines.palette import (
     validate_composite_and_plates,
 )
 from engines.separation import SeparationPaletteEntry, generate_separation_plates_from_file
+from PIL import Image, ImageDraw
+from sqlalchemy.engine.url import make_url
+
+from app.core.config import Settings
+from app.services.workspace.artwork_inspector import (
+    generate_thumbnail_png_bytes,
+    inspect_artwork_file,
+)
 
 
 def _to_swatch_refs(result_entries: list[ExtractedColourSwatch]) -> list[SwatchMatchRef]:

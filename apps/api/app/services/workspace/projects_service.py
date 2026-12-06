@@ -107,11 +107,14 @@ PROJECT_JOB_ACTIVITY_ACTIONS: frozenset[AuditAction] = frozenset(
         AuditAction.EDIT_UNDONE,
         AuditAction.EDIT_REDONE,
         AuditAction.REVISION_SAVED,
+        AuditAction.REVISION_RESTORED,
         AuditAction.REVISION_DISCARDED,
         AuditAction.REVISION_SUBMITTED,
         AuditAction.REVISION_APPROVED,
         AuditAction.REVISION_REJECTED,
+        AuditAction.PREFLIGHT_RUN,
         AuditAction.EXPORT_CREATED,
+        AuditAction.EXPORT_DOWNLOADED,
     }
 )
 
@@ -798,6 +801,11 @@ def create_job_in_project(
         revision_number=1,
         status=RevisionStatus.DRAFT,
         created_by_id=tenant.auth.user.id,
+        notes=payload.notes,
+        settings_json={
+            "change_type": "job_created",
+            "change_summary": f'Initialized job "{payload.name}"',
+        },
     )
     db.add(initial_revision)
     db.flush()
@@ -1081,7 +1089,10 @@ def list_job_activity(
             .where(
                 AuditEvent.organization_id == tenant.organization.id,
                 AuditEvent.action.in_(PROJECT_JOB_ACTIVITY_ACTIONS),
-                AuditEvent.entity_id == job_id,
+                or_(
+                    AuditEvent.entity_id == job_id,
+                    AuditEvent.metadata_json["job_id"].as_string() == str(job_id),
+                ),
             )
             .order_by(AuditEvent.created_at.desc())
             .limit(limit)

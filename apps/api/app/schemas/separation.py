@@ -1,11 +1,17 @@
 """Validation and serialization schemas for separations, plates, and edit operations."""
 
+import json
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.core.enums import EditOperationType, MaskRepresentation, RevisionStatus
+from app.core.enums import (
+    AnalysisMode,
+    EditOperationType,
+    MaskRepresentation,
+    RevisionStatus,
+)
 from app.schemas.common import (
     EntityReadMixin,
     HexColor,
@@ -173,6 +179,13 @@ class SeparationConfigRead(BaseModel):
     max_image_pixels: int
     max_image_dimension_px: int
     supported_mask_representation: MaskRepresentation
+    supported_mask_representations: list[MaskRepresentation] = Field(
+        default_factory=lambda: [MaskRepresentation.BINARY, MaskRepresentation.GRAYSCALE]
+    )
+    supported_min_speckle_px: list[int] = Field(
+        default_factory=lambda: [0, 2, 4, 8]
+    )
+    default_min_speckle_px: int = 2
     limits_provisional: bool = True
     max_brush_size_px: int = 128
     max_morph_radius_px: int = 5
@@ -185,6 +198,8 @@ class SeparationStartRequest(StrictInputSchema):
 
     palette_id: uuid.UUID | None = None
     matching_rule: Literal["exact_rgb", "nearest_cielab"] | None = None
+    mask_representation: MaskRepresentation | None = None
+    min_speckle_px: int | None = Field(default=None, ge=0, le=32)
     tolerance_delta_e: float | None = Field(default=None, ge=0.0, le=100.0)
     ignore_transparent: bool | None = None
     alpha_threshold: int | None = Field(default=None, ge=1, le=255)
@@ -210,6 +225,7 @@ class JobSeparationStateRead(BaseModel):
     job_id: uuid.UUID
     source_asset: ArtworkAssetRead | None = None
     confirmed_palette_id: uuid.UUID | None = None
+    confirmed_palette_analysis_mode: AnalysisMode | None = None
     latest_run: ProcessingRunRead | None = None
     recent_runs: list[ProcessingRunRead]
     active_separation_set: SeparationSetRead | None = None
@@ -234,6 +250,21 @@ class PlateEditApplyRequest(StrictInputSchema):
         "morphology",
     ]
     parameters: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("parameters")
+    @classmethod
+    def validate_parameters_bounds(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """Bound polyline stroke lengths and JSON parameter size cleanly."""
+        points = value.get("points")
+        if isinstance(points, list) and len(points) > 4096:
+            raise ValueError("Single brush/erase stroke cannot exceed 4096 vertices.")
+        try:
+            encoded_len = len(json.dumps(value, separators=(",", ":")))
+        except TypeError as exc:
+            raise ValueError("Edit operation parameters must be JSON-serializable.") from exc
+        if encoded_len > 262_144:
+            raise ValueError("Edit operation parameters exceed maximum 256 KB limit.")
+        return value
 
 
 class SelectRegionRequest(StrictInputSchema):

@@ -15,6 +15,7 @@ from app.api.dependencies.auth import (
 )
 from app.core.config import Settings, get_settings
 from app.core.enums import PermissionCode
+from app.core.rate_limit import rate_limit
 from app.db.session import get_db
 from app.schemas.workspace import JobDetailRead, UploadConfigRead
 from app.services.storage.backend import PrivateStorageBackend, get_storage_backend
@@ -46,6 +47,16 @@ def read_upload_config(
     "/organizations/{organization_id}/jobs/{job_id}/artwork",
     response_model=JobDetailRead,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "upload:artwork",
+                limit_attr="upload_rate_limit_requests",
+                window_attr="upload_rate_limit_window_seconds",
+                scope_org_path=True,
+            )
+        )
+    ],
 )
 async def upload_artwork_to_job(
     job_id: uuid.UUID,
@@ -71,6 +82,16 @@ async def upload_artwork_to_job(
 @router.post(
     "/organizations/{organization_id}/jobs/{job_id}/assets/{asset_id}/retry-preview",
     response_model=JobDetailRead,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "upload:preview_retry",
+                limit_attr="upload_rate_limit_requests",
+                window_attr="upload_rate_limit_window_seconds",
+                scope_org_path=True,
+            )
+        )
+    ],
 )
 def retry_artwork_preview(
     job_id: uuid.UUID,

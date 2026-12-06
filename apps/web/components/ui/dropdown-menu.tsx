@@ -236,10 +236,10 @@ export function DropdownMenu({
 
           {items.map((item) => {
             const itemClasses = cn(
-              "flex min-h-[40px] w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors",
+              "flex min-h-[44px] w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors",
               "focus-visible:outline-offset-[-2px]",
               item.disabled
-                ? "cursor-not-allowed text-slate-400"
+                ? "cursor-not-allowed text-muted/60"
                 : item.tone === "danger"
                   ? "text-status-dangerText hover:bg-status-dangerBg"
                   : "text-ink hover:bg-subtle"

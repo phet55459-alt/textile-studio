@@ -5,8 +5,9 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, type FormEvent } from "react";
 
 import { ErrorState, SkeletonCard } from "@/components/feedback/states";
+import { DotGrid, ShinyText, SpotlightCard } from "@/components/react-bits";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
+import { CardContent, CardFooter, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/features/auth/auth-context";
 import { ApiClientError, getAuthConfig, login } from "@/services/api-client";
@@ -75,74 +76,92 @@ function LoginFormContent() {
   }
 
   return (
-    <Card className="mx-auto max-w-md">
-      <CardHeader
-        headingLevel="h1"
-        title="Sign in to Textile Studio"
-        description="Access your organization workspace and artwork jobs."
-      />
-      <CardContent className="space-y-4">
-        {reason === "expired" && (
-          <div
-            role="status"
-            className="rounded-md border border-status-warningBorder bg-status-warningBg p-3 text-sm text-status-warningText"
-          >
-            Your session has expired. Sign in again.
-          </div>
-        )}
+    <div className="relative isolate flex min-h-[calc(100vh-9rem)] items-center justify-center py-6">
+      <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-lg">
+        <DotGrid
+          dotSize={3}
+          gap={24}
+          baseColor="#273449"
+          activeColor="#3979D8"
+          opacity={0.55}
+          fade={0.45}
+        />
+      </div>
 
-        {errorMsg && <ErrorState compact message={errorMsg} />}
+      <SpotlightCard spotlightColor="#3979D8" className="w-full max-w-md shadow-overlay">
+        <CardHeader
+          headingLevel="h1"
+          eyebrow={
+            <ShinyText trigger="hover" className="text-[11px] font-semibold uppercase tracking-wider">
+              Prepress Studio Access
+            </ShinyText>
+          }
+          title="Sign in to Textile Studio"
+          description="Access your organization workspace and artwork jobs."
+        />
+        <CardContent className="space-y-4">
+          {reason === "expired" && (
+            <div
+              role="status"
+              className="rounded-md border border-status-warningBorder bg-status-warningBg p-3 text-sm text-status-warningText"
+            >
+              Your session has expired. Sign in again.
+            </div>
+          )}
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-          <Input
-            id="login-email"
-            name="email"
-            label="Work email"
-            type="email"
-            autoComplete="email"
-            autoCapitalize="none"
-            spellCheck={false}
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-          />
+          {errorMsg && <ErrorState compact message={errorMsg} />}
 
-          <Input
-            id="login-password"
-            name="password"
-            label="Password"
-            type="password"
-            autoComplete="current-password"
-            required
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
+          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+            <Input
+              id="login-email"
+              name="email"
+              label="Work email"
+              type="email"
+              autoComplete="email"
+              autoCapitalize="none"
+              spellCheck={false}
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+            />
 
-          <Button
-            type="submit"
-            variant="primary"
-            fullWidth
-            loading={submitting}
-            loadingText="Signing in..."
-          >
-            Sign in
-          </Button>
-        </form>
-      </CardContent>
+            <Input
+              id="login-password"
+              name="password"
+              label="Password"
+              type="password"
+              autoComplete="current-password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
 
-      <CardFooter className="text-sm">
-        {allowSelfReg ? (
-          <Link href="/register" className="font-medium text-accent hover:underline">
-            Create an account
+            <Button
+              type="submit"
+              variant="primary"
+              fullWidth
+              loading={submitting}
+              loadingText="Signing in..."
+            >
+              Sign in
+            </Button>
+          </form>
+        </CardContent>
+
+        <CardFooter className="bg-subtle/60 text-sm">
+          {allowSelfReg ? (
+            <Link href="/register" className="font-medium text-accent-text hover:underline">
+              Create an account
+            </Link>
+          ) : (
+            <span className="text-xs text-muted">Access by organization invitation only.</span>
+          )}
+          <Link href="/accept-invitation" className="font-medium text-ink hover:underline">
+            Accept invitation
           </Link>
-        ) : (
-          <span className="text-xs text-muted">Access by organization invitation only.</span>
-        )}
-        <Link href="/accept-invitation" className="font-medium text-ink hover:underline">
-          Accept invitation
-        </Link>
-      </CardFooter>
-    </Card>
+        </CardFooter>
+      </SpotlightCard>
+    </div>
   );
 }
 

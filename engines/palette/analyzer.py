@@ -15,9 +15,11 @@ from PIL import Image, ImageCms, UnidentifiedImageError
 
 from engines.palette.naming import assign_unique_swatch_names
 from engines.palette.quantizer import (
+    StructuralRegionProvider,
     estimate_optimal_ink_count,
+    estimate_perceptual_target_count,
     extract_slic_region_colours,
-    quantize_histogram_deterministic,
+    extract_structure_aware_palette,
     sanitize_transparent_rgb,
     srgb_to_lab,
 )
@@ -26,7 +28,7 @@ from engines.palette.validator import evaluate_palette_quality_summary
 EXACT_ALGORITHM_NAME = "deterministic_exact_histogram"
 EXACT_ALGORITHM_VERSION = "1.0.0"
 QUANTIZED_ALGORITHM_NAME = "deterministic_cielab_kmeans"
-QUANTIZED_ALGORITHM_VERSION = "1.5.0"
+QUANTIZED_ALGORITHM_VERSION = "2.0.0"
 
 DEFAULT_MAX_EXACT_COLOURS = 256
 DEFAULT_MIN_TARGET_COLOURS = 2
@@ -640,10 +642,12 @@ def _extract_histogram_from_arrays(
             ),
         )
 
-    r = rgb_pixels[:, 0].astype(np.uint32)
-    g = rgb_pixels[:, 1].astype(np.uint32)
-    b = rgb_pixels[:, 2].astype(np.uint32)
-    packed = (r << 16) | (g << 8) | b
+    packed = rgb_pixels[:, 0].astype(np.uint32)
+    packed <<= 8
+    packed |= rgb_pixels[:, 1]
+    packed <<= 8
+    packed |= rgb_pixels[:, 2]
+    del rgb_pixels
 
     apply_fringe_weights = False
     if ignore_transparent and vis_alpha is not None:
@@ -657,11 +661,13 @@ def _extract_histogram_from_arrays(
         unique_packed, inverse, counts = np.unique(
             packed, return_inverse=True, return_counts=True
         )
-        alpha_factor = (
+        del packed
+        alpha_factor: NDArray[np.float64] | None = (
             np.where(vis_alpha >= _OPAQUE_ANCHOR_ALPHA, 1.0, _FRINGE_DOWNWEIGHT)
             if (apply_fringe_weights and vis_alpha is not None)
-            else np.ones(analyzed_pixels, dtype=np.float64)
+            else None
         )
+        del vis_alpha
         if compute_spot_weights and rgb.shape[0] >= 3 and rgb.shape[1] >= 3:
             if alpha is not None and ignore_transparent:
                 clean_for_range = sanitize_transparent_rgb(
@@ -669,35 +675,54 @@ def _extract_histogram_from_arrays(
                 )
             else:
                 clean_for_range = rgb
-            local_diff = cv2.dilate(clean_for_range, _Morph_KERNEL_3X3) - cv2.erode(
-                clean_for_range, _Morph_KERNEL_3X3
-            )
-            range_2d = np.max(local_diff, axis=2)
+            dil = cv2.dilate(clean_for_range, _Morph_KERNEL_3X3)
+            ero = cv2.erode(clean_for_range, _Morph_KERNEL_3X3)
+            del clean_for_range
+            cv2.subtract(dil, ero, dst=dil)
+            del ero
+            range_2d = np.max(dil, axis=2)
+            del dil
             if foreground_mask is not None:
                 range_px = range_2d[foreground_mask]
             elif alpha is not None and ignore_transparent:
                 range_px = range_2d[alpha >= alpha_threshold]
             else:
                 range_px = range_2d.reshape(-1)
-            photo_px_w = alpha_factor * np.where(range_px <= 26, 1.0, 0.45)
-            spot_px_w = alpha_factor * np.where(
-                range_px <= 4,
-                12.0,
-                np.where(range_px <= 14, 3.0, 0.20),
-            )
+            del range_2d
+
+            photo_px_w = np.where(range_px <= 26, 1.0, 0.45)
+            if alpha_factor is not None:
+                photo_px_w *= alpha_factor
             photo_raw = np.bincount(
                 inverse, weights=photo_px_w, minlength=len(unique_packed)
             ).astype(np.float64)
+            del photo_px_w
+
+            spot_px_w = np.full(analyzed_pixels, 0.20, dtype=np.float64)
+            spot_px_w[range_px <= 14] = 3.0
+            spot_px_w[range_px <= 4] = 12.0
+            del range_px
+            if alpha_factor is not None:
+                spot_px_w *= alpha_factor
+            del alpha_factor
             spot_raw = np.bincount(
                 inverse, weights=spot_px_w, minlength=len(unique_packed)
             ).astype(np.float64)
+            del spot_px_w, inverse
         else:
-            photo_raw = np.bincount(
-                inverse, weights=alpha_factor, minlength=len(unique_packed)
-            ).astype(np.float64)
+            photo_raw = (
+                np.bincount(inverse, weights=alpha_factor, minlength=len(unique_packed)).astype(
+                    np.float64
+                )
+                if alpha_factor is not None
+                else counts.astype(np.float64)
+            )
             spot_raw = photo_raw
+            del inverse, alpha_factor
     else:
+        del vis_alpha
         unique_packed, counts = np.unique(packed, return_counts=True)
+        del packed
         photo_raw = counts.astype(np.float64)
         spot_raw = photo_raw
 
@@ -737,25 +762,26 @@ def _count_unique_rgb_fast(
         mask = alpha >= alpha_threshold
         if not np.any(mask):
             return 0
-        vis = rgb[mask]
-        packed = (
-            (vis[:, 0].astype(np.uint32) << 16)
-            | (vis[:, 1].astype(np.uint32) << 8)
-            | vis[:, 2].astype(np.uint32)
-        )
+        src = rgb[mask]
+        del mask
     else:
-        flat = rgb.reshape(-1, 3)
-        if flat.shape[0] == 0:
+        src = rgb.reshape(-1, 3)
+        if src.shape[0] == 0:
             return 0
-        packed = (
-            (flat[:, 0].astype(np.uint32) << 16)
-            | (flat[:, 1].astype(np.uint32) << 8)
-            | flat[:, 2].astype(np.uint32)
-        )
+
+    packed = src[:, 0].astype(np.uint32)
+    packed <<= 8
+    packed |= src[:, 1]
+    packed <<= 8
+    packed |= src[:, 2]
+    del src
 
     seen = np.zeros(1 << 24, dtype=np.bool_)
     seen[packed] = True
-    return int(np.count_nonzero(seen))
+    del packed
+    count = int(np.count_nonzero(seen))
+    del seen
+    return count
 
 
 def _build_spatial_proxy(
@@ -838,6 +864,8 @@ def _analyze_arrays(
     strategy: ExtractionStrategy = "auto",
     auto_colour_count: bool = False,
     ignore_border_background: bool = False,
+    perceptual_grouping: bool = False,
+    exact_grouping_max_plates: int = 32,
 ) -> PaletteAnalysisResult:
     if width <= 0 or height <= 0:
         raise PaletteEngineError(
@@ -845,6 +873,11 @@ def _analyze_arrays(
         )
 
     total_pixels = width * height
+    visible_mask = (
+        (alpha >= alpha_threshold)
+        if (alpha is not None and ignore_transparent)
+        else np.ones((height, width), dtype=np.bool_)
+    )
     foreground_mask: NDArray[np.bool_] | None = None
     if ignore_border_background:
         foreground_mask, _ = compute_active_foreground_mask(
@@ -863,15 +896,8 @@ def _analyze_arrays(
             alpha_threshold=alpha_threshold,
             foreground_mask=foreground_mask,
         )
-        if mode == "quantized"
+        if mode in ("quantized", "exact")
         else 0.0
-    )
-    need_spot_weights = mode == "quantized" and (
-        strategy == "spot_graphic"
-        or (
-            strategy == "auto"
-            and (interior_fraction >= 0.30 or total_pixels <= 1_800_000)
-        )
     )
     (
         unique_rgb,
@@ -885,7 +911,7 @@ def _analyze_arrays(
         alpha,
         ignore_transparent=ignore_transparent,
         alpha_threshold=alpha_threshold,
-        compute_spot_weights=need_spot_weights,
+        compute_spot_weights=bool(mode == "quantized" and auto_colour_count),
         foreground_mask=foreground_mask,
     )
     unique_colour_count = len(unique_rgb)
@@ -900,26 +926,52 @@ def _analyze_arrays(
                 locked_rgbs.append(c_rgb)
 
     if mode == "exact":
-        if unique_colour_count > max_exact_colours:
+        if unique_colour_count <= max_exact_colours:
+            selected_clusters = [
+                (
+                    (int(unique_rgb[i, 0]), int(unique_rgb[i, 1]), int(unique_rgb[i, 2])),
+                    int(counts[i]),
+                )
+                for i in range(unique_colour_count)
+            ]
+            algorithm_name = EXACT_ALGORITHM_NAME
+            algorithm_version = EXACT_ALGORITHM_VERSION
+            resolved_target: int | None = None
+            resolved_strategy_label = "exact"
+        elif perceptual_grouping:
+            group_budget = min(
+                max_target_colours,
+                max(min_target_colours, int(exact_grouping_max_plates)),
+            )
+            resolved_target = estimate_perceptual_target_count(
+                unique_rgb,
+                counts,
+                min_colours=max(min_target_colours, 8),
+                max_colours=max(min_target_colours, group_budget),
+            )
+            if len(locked_rgbs) > resolved_target:
+                resolved_target = min(max_target_colours, len(locked_rgbs))
+            selected_clusters = extract_structure_aware_palette(
+                rgb,
+                visible_mask,
+                target_colour_count=resolved_target,
+                locked_colours=locked_rgbs,
+                foreground_mask=foreground_mask,
+                region_provider=StructuralRegionProvider(),
+            )
+            algorithm_name = EXACT_ALGORITHM_NAME
+            algorithm_version = "2.0.0-perceptual"
+            resolved_target = len(selected_clusters)
+            resolved_strategy_label = "perceptual_exact"
+        else:
             raise PaletteEngineError(
                 code="EXACT_COLOUR_LIMIT_EXCEEDED",
                 message=(
                     f"Artwork contains {unique_colour_count:,} unique colours, exceeding the Exact "
-                    f"extraction limit of {max_exact_colours}. Choose Quantized palette reduction "
-                    "and set a target palette size."
+                    f"extraction limit of {max_exact_colours}. Enable Smart Perceptual Grouping "
+                    "or choose Quantized palette reduction and set a target palette size."
                 ),
             )
-        selected_clusters = [
-            (
-                (int(unique_rgb[i, 0]), int(unique_rgb[i, 1]), int(unique_rgb[i, 2])),
-                int(counts[i]),
-            )
-            for i in range(unique_colour_count)
-        ]
-        algorithm_name = EXACT_ALGORITHM_NAME
-        algorithm_version = EXACT_ALGORITHM_VERSION
-        resolved_target: int | None = None
-        resolved_strategy_label = "exact"
     elif mode == "quantized":
         if strategy == "spot_graphic":
             effective_strategy: Literal["spot_graphic", "photographic"] = "spot_graphic"
@@ -931,17 +983,17 @@ def _analyze_arrays(
             )
             effective_strategy = "spot_graphic" if is_spot else "photographic"
 
-        active_weights = (
-            spot_weights if effective_strategy == "spot_graphic" else photo_weights
-        )
         if auto_colour_count:
             resolved_target = estimate_optimal_ink_count(
                 unique_rgb,
                 counts,
-                active_weights,
+                spot_weights if effective_strategy == "spot_graphic" else photo_weights,
                 strategy=effective_strategy,
                 min_colours=min_target_colours,
-                max_colours=min(max_target_colours, 16),
+                max_colours=min(
+                    max_target_colours,
+                    16 if effective_strategy == "spot_graphic" else 32,
+                ),
                 locked_count=len(locked_rgbs),
             )
         else:
@@ -965,26 +1017,15 @@ def _analyze_arrays(
                     f"of locked colours ({len(locked_rgbs)})."
                 ),
             )
-        spatial_regions = (
-            _build_spatial_proxy(
-                rgb,
-                alpha,
-                ignore_transparent=ignore_transparent,
-                alpha_threshold=alpha_threshold,
-                foreground_mask=foreground_mask,
-            )
-            if (unique_colour_count > max(resolved_target, 64))
-            else None
-        )
-        selected_clusters = quantize_histogram_deterministic(
-            unique_rgb,
-            counts,
+        selected_clusters = extract_structure_aware_palette(
+            rgb,
+            visible_mask,
             target_colour_count=resolved_target,
             locked_colours=locked_rgbs,
-            quality_weights=active_weights,
-            spatial_regions=spatial_regions,
-            strategy=effective_strategy,
-            max_iterations=max_kmeans_iterations,
+            foreground_mask=foreground_mask,
+            region_provider=(
+                StructuralRegionProvider() if effective_strategy == "photographic" else None
+            ),
         )
         algorithm_name = QUANTIZED_ALGORITHM_NAME
         algorithm_version = QUANTIZED_ALGORITHM_VERSION
@@ -1095,6 +1136,8 @@ def analyze_image_object(
     strategy: ExtractionStrategy = "auto",
     auto_colour_count: bool = False,
     ignore_border_background: bool = False,
+    perceptual_grouping: bool = False,
+    exact_grouping_max_plates: int = 32,
 ) -> PaletteAnalysisResult:
     """Analyze a Pillow image deterministically in Exact or Quantized mode."""
     width_raw, height_raw = image.size
@@ -1130,6 +1173,8 @@ def analyze_image_object(
         strategy=strategy,
         auto_colour_count=auto_colour_count,
         ignore_border_background=ignore_border_background,
+        perceptual_grouping=perceptual_grouping,
+        exact_grouping_max_plates=exact_grouping_max_plates,
     )
 
 
@@ -1220,6 +1265,8 @@ def analyze_image_file(
     strategy: ExtractionStrategy = "auto",
     auto_colour_count: bool = False,
     ignore_border_background: bool = False,
+    perceptual_grouping: bool = False,
+    exact_grouping_max_plates: int = 32,
 ) -> PaletteAnalysisResult:
     """Safely open an artwork file via pyvips + EXIF autorot + ICC normalization and analyze."""
     _, _, source_mode, has_alpha, dpi_x, dpi_y = _read_header_metadata_pillow(
@@ -1256,6 +1303,8 @@ def analyze_image_file(
         strategy=strategy,
         auto_colour_count=auto_colour_count,
         ignore_border_background=ignore_border_background,
+        perceptual_grouping=perceptual_grouping,
+        exact_grouping_max_plates=exact_grouping_max_plates,
     )
 
 
@@ -1274,6 +1323,8 @@ def analyze_image_bytes(
     strategy: ExtractionStrategy = "auto",
     auto_colour_count: bool = False,
     ignore_border_background: bool = False,
+    perceptual_grouping: bool = False,
+    exact_grouping_max_plates: int = 32,
 ) -> PaletteAnalysisResult:
     """Analyze in-memory artwork image bytes via pyvips + EXIF autorot + ICC normalization."""
     _, _, source_mode, has_alpha, dpi_x, dpi_y = _read_header_metadata_pillow(
@@ -1315,4 +1366,6 @@ def analyze_image_bytes(
         strategy=strategy,
         auto_colour_count=auto_colour_count,
         ignore_border_background=ignore_border_background,
+        perceptual_grouping=perceptual_grouping,
+        exact_grouping_max_plates=exact_grouping_max_plates,
     )

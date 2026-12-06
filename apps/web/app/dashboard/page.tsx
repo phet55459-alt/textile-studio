@@ -13,6 +13,7 @@ import {
 } from "@/components/feedback/states";
 import { PageHeader } from "@/components/layout/page-header";
 import { ProtectedGate } from "@/components/protected-gate";
+import { CountUp, SpotlightCard } from "@/components/react-bits";
 import { Badge } from "@/components/ui/badge";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -75,7 +76,7 @@ function DashboardContent() {
         <div className="min-w-0">
           <Link
             href={`/jobs/${job.id}`}
-            className="font-medium text-ink underline-offset-4 hover:text-accent hover:underline"
+            className="font-medium text-ink underline-offset-4 hover:text-accent-text hover:underline"
           >
             <TruncatedText text={job.name} />
           </Link>
@@ -91,7 +92,7 @@ function DashboardContent() {
       render: (job) => (
         <Link
           href={`/projects/${job.project_id}`}
-          className="text-xs font-medium text-ink-secondary hover:text-accent hover:underline"
+          className="text-xs font-medium text-ink-secondary hover:text-accent-text hover:underline"
         >
           <TruncatedText text={job.project_name} className="max-w-[14rem]" />
         </Link>
@@ -212,64 +213,78 @@ function DashboardContent() {
 
       {!loading && !error && summary && (
         <>
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <Card>
-              <CardContent compact>
-                <p className="text-xs font-semibold uppercase tracking-wider text-muted">
-                  Active Projects
+          <div className="grid gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
+            <SpotlightCard spotlightColor="#3979D8">
+              <CardContent compact className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-muted">
+                    Active Projects
+                  </p>
+                  <span className="h-2 w-2 rounded-full bg-accent-text" aria-hidden="true" />
+                </div>
+                <p className="text-2xl font-semibold tabular-nums text-ink">
+                  <CountUp to={summary.counts.active_projects} trigger="load" duration={0.45} />
                 </p>
-                <p className="mt-1 text-2xl font-semibold tabular-nums text-ink">
-                  {summary.counts.active_projects}
-                </p>
-                <p className="mt-1 text-xs text-muted">
-                  {summary.counts.archived_projects} archived
-                </p>
+                <p className="text-xs text-muted">{summary.counts.archived_projects} archived</p>
               </CardContent>
-            </Card>
+            </SpotlightCard>
 
-            <Card>
-              <CardContent compact>
-                <p className="text-xs font-semibold uppercase tracking-wider text-muted">
-                  Total Jobs
+            <SpotlightCard spotlightColor="#3979D8">
+              <CardContent compact className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-muted">
+                    Total Jobs
+                  </p>
+                  <span className="h-2 w-2 rounded-full bg-blue-400" aria-hidden="true" />
+                </div>
+                <p className="text-2xl font-semibold tabular-nums text-ink">
+                  <CountUp to={summary.counts.total_jobs} trigger="load" duration={0.45} />
                 </p>
-                <p className="mt-1 text-2xl font-semibold tabular-nums text-ink">
-                  {summary.counts.total_jobs}
-                </p>
-                <p className="mt-1 text-xs text-muted">
+                <p className="text-xs text-muted">
                   Across {summary.counts.total_projects} project
                   {summary.counts.total_projects === 1 ? "" : "s"}
                 </p>
               </CardContent>
-            </Card>
+            </SpotlightCard>
 
-            <Card>
-              <CardContent compact>
-                <p className="text-xs font-semibold uppercase tracking-wider text-muted">
-                  Draft &amp; Processing
+            <SpotlightCard spotlightColor="#F59E0B">
+              <CardContent compact className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-muted">
+                    Draft &amp; Processing
+                  </p>
+                  <span className="h-2 w-2 rounded-full bg-amber-400" aria-hidden="true" />
+                </div>
+                <p className="text-2xl font-semibold tabular-nums text-ink">
+                  <CountUp to={countInProgress} trigger="load" duration={0.45} />
                 </p>
-                <p className="mt-1 text-2xl font-semibold tabular-nums text-ink">
-                  {countInProgress}
-                </p>
-                <p className="mt-1 text-xs text-muted">
+                <p className="text-xs text-muted">
                   {summary.counts.jobs_by_status["draft"] ?? 0} draft ·{" "}
                   {summary.counts.jobs_by_status["processing"] ?? 0} processing
                 </p>
               </CardContent>
-            </Card>
+            </SpotlightCard>
 
-            <Card>
-              <CardContent compact>
-                <p className="text-xs font-semibold uppercase tracking-wider text-muted">
-                  Review &amp; Approved
+            <SpotlightCard spotlightColor="#10B981">
+              <CardContent compact className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-muted">
+                    Review &amp; Approved
+                  </p>
+                  <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                </div>
+                <p className="text-2xl font-semibold tabular-nums text-ink">
+                  <CountUp
+                    to={countNeedsReview + countApprovedOrExported}
+                    trigger="load"
+                    duration={0.45}
+                  />
                 </p>
-                <p className="mt-1 text-2xl font-semibold tabular-nums text-ink">
-                  {countNeedsReview + countApprovedOrExported}
-                </p>
-                <p className="mt-1 text-xs text-muted">
+                <p className="text-xs text-muted">
                   {countNeedsReview} awaiting review · {countApprovedOrExported} ready
                 </p>
               </CardContent>
-            </Card>
+            </SpotlightCard>
           </div>
 
           {summary.counts.total_projects === 0 ? (
@@ -361,7 +376,7 @@ function DashboardContent() {
                                   <li key={job.id} className="py-2.5 first:pt-0 last:pb-0">
                                     <Link
                                       href={`/jobs/${job.id}`}
-                                      className="block text-sm font-medium text-ink hover:text-accent hover:underline"
+                                      className="block text-sm font-medium text-ink hover:text-accent-text hover:underline"
                                     >
                                       <TruncatedText text={job.name} />
                                     </Link>
@@ -397,7 +412,7 @@ function DashboardContent() {
                                     <div className="min-w-0 flex-1">
                                       <Link
                                         href={`/projects/${proj.id}`}
-                                        className="block text-sm font-medium text-ink hover:text-accent hover:underline"
+                                        className="block text-sm font-medium text-ink hover:text-accent-text hover:underline"
                                       >
                                         <TruncatedText text={proj.name} />
                                       </Link>

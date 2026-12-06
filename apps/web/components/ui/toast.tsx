@@ -233,7 +233,7 @@ export function ToastProvider({ children }: Readonly<{ children: ReactNode }>) {
                 data-toast-dismiss="true"
                 aria-label="Dismiss notification"
                 onClick={() => dismissToast(toast.id)}
-                className="inline-flex min-h-[32px] min-w-[32px] shrink-0 items-center justify-center rounded text-muted hover:bg-subtle hover:text-ink"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded text-muted hover:bg-subtle hover:text-ink"
               >
                 <CloseIcon className="h-3.5 w-3.5" />
               </button>

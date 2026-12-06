@@ -15,6 +15,7 @@ from app.api.dependencies.auth import (
 from app.core.config import Settings, get_settings
 from app.core.enums import PermissionCode
 from app.core.errors import BadRequestError
+from app.core.rate_limit import rate_limit
 from app.db.session import get_db
 from app.schemas.processing import (
     AnalysisConfigRead,
@@ -89,6 +90,16 @@ def read_job_analysis_state(
     "/organizations/{organization_id}/jobs/{job_id}/analysis",
     response_model=ProcessingRunRead,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "processing:analysis",
+                limit_attr="processing_rate_limit_requests",
+                window_attr="processing_rate_limit_window_seconds",
+                scope_org_path=True,
+            )
+        )
+    ],
 )
 def trigger_job_analysis(
     job_id: uuid.UUID,
@@ -121,15 +132,26 @@ def read_processing_run_status(
     run_id: uuid.UUID,
     tenant: Annotated[TenantContext, Depends(require_permission(PermissionCode.ARTWORK_VIEW))],
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> ProcessingRunRead:
     """Poll status, stage, progress, and failure details for a processing run."""
-    return get_processing_run(db, tenant=tenant, run_id=run_id)
+    return get_processing_run(db, tenant=tenant, run_id=run_id, settings=settings)
 
 
 @router.post(
     "/organizations/{organization_id}/processing-runs/{run_id}/retry",
     response_model=ProcessingRunRead,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "processing:analysis_retry",
+                limit_attr="processing_rate_limit_requests",
+                window_attr="processing_rate_limit_window_seconds",
+                scope_org_path=True,
+            )
+        )
+    ],
 )
 def retry_failed_analysis_run(
     run_id: uuid.UUID,
@@ -450,7 +472,19 @@ def stream_palette_plate_svg(
     )
 
 
-@router.get("/organizations/{organization_id}/jobs/{job_id}/palettes/{palette_id}/export-zip")
+@router.get(
+    "/organizations/{organization_id}/jobs/{job_id}/palettes/{palette_id}/export-zip",
+    dependencies=[
+        Depends(
+            rate_limit(
+                "export:palette_zip",
+                limit_attr="export_rate_limit_requests",
+                window_attr="export_rate_limit_window_seconds",
+                scope_org_path=True,
+            )
+        )
+    ],
+)
 def download_palette_separation_zip(
     job_id: uuid.UUID,
     palette_id: uuid.UUID,

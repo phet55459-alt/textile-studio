@@ -7,15 +7,20 @@ import type {
   AuthActionResponse,
   AuthPublicConfig,
   AuditEventItem,
+  CreateExportPayload,
   CurrentUserResponse,
   DashboardSummary,
   EditHistoryState,
+  ExportDownloadLinkItem,
+  ExportRecordItem,
   HealthResponse,
   InvitationCreateResponse,
   InvitationPreview,
   InvitationSummary,
   JobAnalysisState,
   JobDetail,
+  JobExportState,
+  JobRevisionsState,
   JobSeparationState,
   JobSortOption,
   JobStatus,
@@ -24,6 +29,7 @@ import type {
   OrgRole,
   OrganizationDetail,
   OrganizationMemberDetail,
+  PaginatedAuditEvents,
   PaginatedJobs,
   PaginatedProjects,
   PaletteDetail,
@@ -31,12 +37,16 @@ import type {
   PixelSampleItem,
   PlateEditApplyPayload,
   PlateViewMode,
+  PreflightReportItem,
   ProcessingRunItem,
   ProjectDetail,
   ProjectSortOption,
   ProjectStatus,
   ProjectSummary,
   RegisterResponse,
+  RevisionDetailResponse,
+  RevisionRestorePayload,
+  RevisionRestoreResponse,
   SelectRegionResponse,
   SeparationMatchingRule,
   SeparationSetDetail,
@@ -277,7 +287,12 @@ export async function updateOrganizationSettings(
   organizationId: string,
   payload: {
     name?: string;
-    settings_json?: { allow_self_approval: boolean; ai_training_opt_in: boolean };
+    settings_json?: {
+      allow_self_approval: boolean;
+      ai_training_opt_in: boolean;
+      default_timezone?: string;
+      workspace_notes?: string | null;
+    };
   }
 ): Promise<OrganizationDetail> {
   return requestJson<OrganizationDetail>(`/api/v1/organizations/${organizationId}/settings`, {
@@ -368,6 +383,55 @@ export async function listAuditEvents(organizationId: string): Promise<AuditEven
   return requestJson<AuditEventItem[]>(`/api/v1/organizations/${organizationId}/audit-events`, {
     method: "GET",
   });
+}
+
+export async function queryAuditEvents(
+  organizationId: string,
+  params?: {
+    action?: string;
+    outcome?: string;
+    entity_type?: string;
+    actor_user_id?: string;
+    date_from?: string;
+    date_to?: string;
+    q?: string;
+    page?: number;
+    page_size?: number;
+  }
+): Promise<PaginatedAuditEvents> {
+  const sp = new URLSearchParams();
+  if (params?.action) {
+    sp.set("action", params.action);
+  }
+  if (params?.outcome) {
+    sp.set("outcome", params.outcome);
+  }
+  if (params?.entity_type) {
+    sp.set("entity_type", params.entity_type);
+  }
+  if (params?.actor_user_id) {
+    sp.set("actor_user_id", params.actor_user_id);
+  }
+  if (params?.date_from) {
+    sp.set("date_from", params.date_from);
+  }
+  if (params?.date_to) {
+    sp.set("date_to", params.date_to);
+  }
+  if (params?.q && params.q.trim()) {
+    sp.set("q", params.q.trim());
+  }
+  if (params?.page) {
+    sp.set("page", String(params.page));
+  }
+  if (params?.page_size) {
+    sp.set("page_size", String(params.page_size));
+  }
+  const qs = sp.toString();
+  return requestJson<PaginatedAuditEvents>(
+    `/api/v1/organizations/${organizationId}/audit-logs${qs ? `?${qs}` : ""}`,
+    { method: "GET" }
+  );
 }
 
 export async function getDashboardSummary(organizationId: string): Promise<DashboardSummary> {
@@ -1132,6 +1196,8 @@ export async function fetchPlateOverlayPreview(
 export interface StartJobSeparationPayload {
   palette_id?: string | null;
   matching_rule?: SeparationMatchingRule | null;
+  mask_representation?: "binary" | "grayscale" | null;
+  min_speckle_px?: number | null;
   tolerance_delta_e?: number | null;
   ignore_transparent?: boolean | null;
   alpha_threshold?: number | null;
@@ -1343,4 +1409,114 @@ export async function discardSeparationDraft(
     `/api/v1/organizations/${organizationId}/jobs/${jobId}/separation-sets/${separationSetId}/discard-draft`,
     { method: "POST" }
   );
+}
+
+export async function getJobExportState(
+  organizationId: string,
+  jobId: string
+): Promise<JobExportState> {
+  return requestJson<JobExportState>(
+    `/api/v1/organizations/${organizationId}/jobs/${jobId}/exports`
+  );
+}
+
+export async function runRevisionPreflight(
+  organizationId: string,
+  jobId: string,
+  revisionId: string,
+  payload?: { target_dpi?: number | null }
+): Promise<PreflightReportItem> {
+  return requestJson<PreflightReportItem>(
+    `/api/v1/organizations/${organizationId}/jobs/${jobId}/revisions/${revisionId}/preflight`,
+    {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : JSON.stringify({}),
+    }
+  );
+}
+
+export async function createRevisionExport(
+  organizationId: string,
+  jobId: string,
+  payload: CreateExportPayload
+): Promise<ExportRecordItem> {
+  return requestJson<ExportRecordItem>(
+    `/api/v1/organizations/${organizationId}/jobs/${jobId}/exports`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function getExportDetail(
+  organizationId: string,
+  exportId: string
+): Promise<ExportRecordItem> {
+  return requestJson<ExportRecordItem>(
+    `/api/v1/organizations/${organizationId}/exports/${exportId}`
+  );
+}
+
+export async function retryExport(
+  organizationId: string,
+  exportId: string
+): Promise<ExportRecordItem> {
+  return requestJson<ExportRecordItem>(
+    `/api/v1/organizations/${organizationId}/exports/${exportId}/retry`,
+    { method: "POST" }
+  );
+}
+
+export async function createExportDownloadLink(
+  organizationId: string,
+  exportId: string
+): Promise<ExportDownloadLinkItem> {
+  return requestJson<ExportDownloadLinkItem>(
+    `/api/v1/organizations/${organizationId}/exports/${exportId}/download-link`,
+    { method: "POST" }
+  );
+}
+
+export async function getJobRevisions(
+  organizationId: string,
+  jobId: string
+): Promise<JobRevisionsState> {
+  return requestJson<JobRevisionsState>(
+    `/api/v1/organizations/${organizationId}/jobs/${jobId}/revisions`
+  );
+}
+
+export async function getRevisionDetail(
+  organizationId: string,
+  jobId: string,
+  revisionId: string
+): Promise<RevisionDetailResponse> {
+  return requestJson<RevisionDetailResponse>(
+    `/api/v1/organizations/${organizationId}/jobs/${jobId}/revisions/${revisionId}`
+  );
+}
+
+export async function restoreJobRevision(
+  organizationId: string,
+  jobId: string,
+  revisionId: string,
+  payload: RevisionRestorePayload = {}
+): Promise<RevisionRestoreResponse> {
+  return requestJson<RevisionRestoreResponse>(
+    `/api/v1/organizations/${organizationId}/jobs/${jobId}/revisions/${revisionId}/restore`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function resolveApiUrl(relativePath: string): string {
+  if (/^https?:\/\//i.test(relativePath)) {
+    return relativePath;
+  }
+  const { apiBaseUrl } = getPublicEnv();
+  const normalized = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
+  return `${apiBaseUrl}${normalized}`;
 }

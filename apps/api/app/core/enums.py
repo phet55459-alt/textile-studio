@@ -280,10 +280,12 @@ class PreflightStatus(StrEnum):
 
 
 class ExportFormat(StrEnum):
-    """Export target package/asset formats (SRS §4.8)."""
+    """Export target package/asset formats (SRS §4.8, FR-EXP-012)."""
 
     PNG_PLATES = "png_plates"
     TIFF_PLATES = "tiff_plates"
+    PSD_LAYERED = "psd_layered"
+    PSD_MULTICHANNEL = "psd_multichannel"
     ZIP_BUNDLE = "zip_bundle"
     JSON_MANIFEST = "json_manifest"
     CSV_MANIFEST = "csv_manifest"
@@ -348,6 +350,8 @@ class AuditAction(StrEnum):
     EDIT_REDONE = "edit_redone"
     REVISION_SAVED = "revision_saved"
     REVISION_DISCARDED = "revision_discarded"
+    REVISION_RESTORED = "revision_restored"
+    PREFLIGHT_RUN = "preflight_run"
     ARTWORK_DOWNLOADED = "artwork_downloaded"
     EXPORT_CREATED = "export_created"
     EXPORT_DOWNLOADED = "export_downloaded"

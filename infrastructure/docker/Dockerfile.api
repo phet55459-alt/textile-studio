@@ -1,0 +1,48 @@
+# Vendor-neutral production API container template (OQ-SEC-07: no cloud vendor assumed).
+# Build from repository root:
+#   docker build -f infrastructure/docker/Dockerfile.api -t textile-studio-api:latest .
+#
+# Never bake .env or secrets into this image; inject runtime env vars via your runtime/orchestrator.
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app/apps/api:/app \
+    PORT=8000 \
+    UVICORN_WORKERS=1 \
+    FORWARDED_ALLOW_IPS=127.0.0.1
+
+WORKDIR /app
+
+# Runtime libs needed by image codecs / pyvips if wheel falls back to system libs
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0 \
+    libgl1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY engines /app/engines
+COPY apps/api/pyproject.toml /app/apps/api/pyproject.toml
+COPY apps/api/alembic.ini /app/apps/api/alembic.ini
+COPY apps/api/alembic /app/apps/api/alembic
+COPY apps/api/app /app/apps/api/app
+COPY apps/api/scripts /app/apps/api/scripts
+
+RUN pip install --upgrade pip \
+    && pip install /app/engines /app/apps/api
+
+RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /app/apps/api/storage \
+    && chown -R appuser:appuser /app
+
+USER appuser
+WORKDIR /app/apps/api
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import os, urllib.request; port = os.environ.get('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/v1/health/ready', timeout=4)"
+
+# Fail-fast configuration validation also runs inside FastAPI lifespan on startup.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers ${UVICORN_WORKERS} --proxy-headers --forwarded-allow-ips=${FORWARDED_ALLOW_IPS}"]

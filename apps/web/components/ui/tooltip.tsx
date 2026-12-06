@@ -104,7 +104,7 @@ export function Tooltip({ content, children, side = "top", className }: TooltipP
         onMouseEnter={clearTimer}
         onMouseLeave={scheduleHide}
         className={cn(
-          "pointer-events-auto absolute z-50 max-w-xs whitespace-normal rounded-md border border-slate-700 bg-ink px-2.5 py-1.5 text-xs font-normal leading-snug text-white shadow-overlay",
+          "pointer-events-auto absolute z-50 max-w-xs whitespace-normal rounded-md border border-border-strong bg-elevated px-2.5 py-1.5 text-xs font-normal leading-snug text-ink shadow-overlay",
           positionClasses[side],
           visible ? "block" : "sr-only"
         )}

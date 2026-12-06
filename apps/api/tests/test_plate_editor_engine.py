@@ -11,6 +11,7 @@ from engines.separation import (
     apply_morphology_on_mask,
     apply_operation_to_plate_states,
     bundle_separation_snapshot,
+    decode_plate_mask_alpha_png,
     inspect_connected_region_on_mask,
     restore_separation_snapshot,
 )
@@ -279,3 +280,103 @@ def test_morphology_dilate_erode_and_radius_guard() -> None:
             max_morph_radius_px=5,
         )
     assert err.value.code == "INVALID_MORPHOLOGY_RADIUS"
+
+
+def test_editor_operations_preserve_soft_alpha_edges() -> None:
+    """Flood-fill, recolour, merge, and split preserve soft anti-aliased alpha edges."""
+    a1 = np.zeros((32, 32), dtype=np.uint8)
+    a1[2:10, 2:10] = 255
+    a1[1, 2:10] = 96
+    a1[18:26, 18:26] = 255
+    a1[26, 18:26] = 64
+
+    a2 = np.zeros((32, 32), dtype=np.uint8)
+    a2[12:16, 12:16] = 128
+
+    def _alpha_png(arr: np.ndarray) -> bytes:
+        return bytes(
+            pyvips.Image.new_from_memory(arr.tobytes(), 32, 32, 1, "uchar").write_to_buffer(".png")
+        )
+
+    p1_png = _alpha_png(a1)
+    p2_png = _alpha_png(a2)
+
+    filled_png, *_ = apply_flood_fill_on_mask(
+        p1_png, canvas_width=32, canvas_height=32, seed_x=0, seed_y=0, fill_mode="add"
+    )
+    filled_u8 = decode_plate_mask_alpha_png(filled_png, expected_width=32, expected_height=32)
+    assert set([64, 96, 255]).issubset(set(np.unique(filled_u8).tolist()))
+
+    states = [
+        EditablePlateState(
+            plate_id="p1",
+            palette_entry_id="pe-1",
+            name="Rose",
+            colour_hex="#A02030",
+            rgb_r=160,
+            rgb_g=32,
+            rgb_b=48,
+            is_visible=True,
+            sort_order=0,
+            swatch_metadata_json=None,
+            mask_png_bytes=p1_png,
+        ),
+        EditablePlateState(
+            plate_id="p2",
+            palette_entry_id="pe-2",
+            name="Gold",
+            colour_hex="#B89A58",
+            rgb_r=184,
+            rgb_g=154,
+            rgb_b=88,
+            is_visible=True,
+            sort_order=1,
+            swatch_metadata_json=None,
+            mask_png_bytes=p2_png,
+        ),
+    ]
+    merged, _ = apply_operation_to_plate_states(
+        states,
+        canvas_width=32,
+        canvas_height=32,
+        operation_type="merge_plates",
+        target_plate_id="p1",
+        parameters={"source_plate_id": "p2", "target_plate_id": "p1"},
+    )
+    merged_u8 = decode_plate_mask_alpha_png(
+        merged[0].mask_png_bytes, expected_width=32, expected_height=32
+    )
+    assert set([0, 64, 96, 128, 255]).issubset(set(np.unique(merged_u8).tolist()))
+
+    recol, _ = apply_operation_to_plate_states(
+        states,
+        canvas_width=32,
+        canvas_height=32,
+        operation_type="recolour_region",
+        target_plate_id="p1",
+        parameters={"source_plate_id": "p1", "target_plate_id": "p2", "seed_x": 5, "seed_y": 5},
+    )
+    recol_dst_u8 = decode_plate_mask_alpha_png(
+        recol[1].mask_png_bytes, expected_width=32, expected_height=32
+    )
+    assert 96 in np.unique(recol_dst_u8).tolist()
+    assert 128 in np.unique(recol_dst_u8).tolist()
+
+    split_st, _ = apply_operation_to_plate_states(
+        [states[0]],
+        canvas_width=32,
+        canvas_height=32,
+        operation_type="split_plate",
+        target_plate_id="p1",
+        parameters={"seed_x": 5, "seed_y": 5, "new_plate_id": "p-split"},
+    )
+    assert 64 in np.unique(
+        decode_plate_mask_alpha_png(
+            split_st[0].mask_png_bytes, expected_width=32, expected_height=32
+        )
+    ).tolist()
+    assert 96 in np.unique(
+        decode_plate_mask_alpha_png(
+            split_st[1].mask_png_bytes, expected_width=32, expected_height=32
+        )
+    ).tolist()

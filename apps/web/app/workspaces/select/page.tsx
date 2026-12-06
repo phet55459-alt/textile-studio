@@ -6,9 +6,10 @@ import { useState, type FormEvent } from "react";
 import { EmptyState, ErrorState, TruncatedText } from "@/components/feedback/states";
 import { PageHeader } from "@/components/layout/page-header";
 import { ProtectedGate } from "@/components/protected-gate";
+import { SpotlightCard } from "@/components/react-bits";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { CardContent, CardHeader } from "@/components/ui/card";
 import { BuildingIcon } from "@/components/ui/icons";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
@@ -70,7 +71,7 @@ export default function SelectWorkspacePage() {
 
         {errorMsg && <ErrorState compact message={errorMsg} />}
 
-        <Card>
+        <SpotlightCard spotlightColor="#3979D8">
           <CardHeader
             title="Your Workspace Memberships"
             actions={
@@ -126,9 +127,9 @@ export default function SelectWorkspacePage() {
               />
             )}
           </CardContent>
-        </Card>
+        </SpotlightCard>
 
-        <Card>
+        <SpotlightCard spotlightColor="#3979D8">
           <CardHeader
             title="Create New Workspace"
             description="Creates a separate organization tenant with you assigned as Owner / Admin."
@@ -155,7 +156,7 @@ export default function SelectWorkspacePage() {
               </Button>
             </form>
           </CardContent>
-        </Card>
+        </SpotlightCard>
       </div>
     </ProtectedGate>
   );

@@ -2,20 +2,25 @@
 
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.routes.artwork import router as artwork_router
 from app.api.routes.auth import router as auth_router
+from app.api.routes.exports import router as exports_router
 from app.api.routes.health import router as health_router
 from app.api.routes.invitations import router as invitations_router
 from app.api.routes.organizations import router as organizations_router
 from app.api.routes.palette import router as palette_router
 from app.api.routes.projects import router as projects_router
+from app.api.routes.revisions import router as revisions_router
 from app.api.routes.separations import router as separations_router
 from app.core.config import Settings, get_settings
+from app.core.deployment import assert_deployment_settings_valid
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, request_id_ctx
 
@@ -27,9 +32,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     settings = settings_override or get_settings()
     configure_logging(level=settings.log_level, log_format=settings.log_format)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        report = assert_deployment_settings_valid(settings)
+        for warning in report.warnings:
+            logger.warning("Deployment configuration notice: %s", warning)
+        yield
+
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
+        lifespan=lifespan,
         docs_url="/docs" if settings.app_env == "development" else None,
         redoc_url=None,
         openapi_url=f"{settings.api_v1_prefix}/openapi.json"
@@ -39,6 +52,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     if settings_override is not None:
         app.dependency_overrides[get_settings] = lambda: settings_override
+
+    if settings.trusted_hosts and "*" not in settings.trusted_hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.trusted_hosts)
 
     app.add_middleware(
         CORSMiddleware,
@@ -77,6 +93,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(artwork_router, prefix=settings.api_v1_prefix)
     app.include_router(palette_router, prefix=settings.api_v1_prefix)
     app.include_router(separations_router, prefix=settings.api_v1_prefix)
+    app.include_router(revisions_router, prefix=settings.api_v1_prefix)
+    app.include_router(exports_router, prefix=settings.api_v1_prefix)
 
     logger.info("Initialized %s in %s mode", settings.app_name, settings.app_env)
     return app

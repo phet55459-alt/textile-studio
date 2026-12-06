@@ -7,7 +7,6 @@ from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Literal
 
-from engines.palette import count_unique_colours_file
 from fastapi import UploadFile
 from PIL import Image
 from sqlalchemy import select
@@ -38,6 +37,8 @@ from app.services.workspace.artwork_inspector import (
     inspect_artwork_file,
 )
 from app.services.workspace.projects_service import serialize_job_detail
+from app.services.workspace.revisions_service import allocate_next_revision
+from engines.palette import count_unique_colours_file
 
 _UPLOAD_CHUNK_BYTES = 65_536
 
@@ -238,7 +239,7 @@ async def upload_job_artwork(
 ) -> JobDetailRead:
     """Stream, validate, store immutably, inspect, and preview artwork for a job."""
     job = _get_job_for_artwork(db, organization_id=tenant.organization.id, job_id=job_id)
-    current_rev = _assert_job_allows_source_mutation(db, job=job)
+    _ = _assert_job_allows_source_mutation(db, job=job)
 
     existing_active_sources = list(
         db.scalars(
@@ -314,9 +315,20 @@ async def upload_job_artwork(
         db.flush()
 
         job.source_asset_id = source_asset.id
-        if current_rev is not None:
-            current_rev.source_asset_id = source_asset.id
-            current_rev.source_checksum_sha256 = source_asset.checksum_sha256
+        summary_verb = "Replaced" if existing_active_sources else "Uploaded"
+        new_rev = allocate_next_revision(
+            db,
+            job=job,
+            actor_user_id=tenant.auth.user.id,
+            change_type="artwork_replaced" if existing_active_sources else "artwork_uploaded",
+            change_summary=f"{summary_verb} source artwork '{source_asset.original_filename}'",
+            source_asset_id=source_asset.id,
+            source_checksum_sha256=source_asset.checksum_sha256,
+            settings_json={
+                "asset_id": str(source_asset.id),
+                "original_filename": source_asset.original_filename,
+            },
+        )
 
         with storage.open_local_copy(storage_key) as readable_path:
             _derive_and_attach_preview(
@@ -363,6 +375,8 @@ async def upload_job_artwork(
                 "checksum_sha256": source_asset.checksum_sha256,
                 "preview_status": source_asset.preview_status.value,
                 "replaced_asset_ids": replaced_asset_ids,
+                "revision_id": str(new_rev.id),
+                "revision_number": new_rev.revision_number,
             },
         )
         db.commit()
@@ -436,7 +450,7 @@ def remove_job_artwork(
 ) -> JobDetailRead:
     """Detach source artwork from the active job while preserving immutable source history."""
     job = _get_job_for_artwork(db, organization_id=tenant.organization.id, job_id=job_id)
-    current_rev = _assert_job_allows_source_mutation(db, job=job)
+    _ = _assert_job_allows_source_mutation(db, job=job)
     asset = _get_asset_for_job(
         db,
         organization_id=tenant.organization.id,
@@ -475,9 +489,16 @@ def remove_job_artwork(
     asset.is_active = False
     if job.source_asset_id == asset.id:
         job.source_asset_id = None
-    if current_rev is not None and current_rev.source_asset_id == asset.id:
-        current_rev.source_asset_id = None
-        current_rev.source_checksum_sha256 = None
+    new_rev = allocate_next_revision(
+        db,
+        job=job,
+        actor_user_id=tenant.auth.user.id,
+        change_type="artwork_removed",
+        change_summary=f"Detached active source artwork '{asset.original_filename}'",
+        source_asset_id=None,
+        source_checksum_sha256=None,
+        settings_json={"detached_asset_id": str(asset.id)},
+    )
 
     record_audit_event(
         db,
@@ -493,6 +514,8 @@ def remove_job_artwork(
             "asset_id": str(asset.id),
             "original_filename": asset.original_filename,
             "original_preserved": True,
+            "revision_id": str(new_rev.id),
+            "revision_number": new_rev.revision_number,
         },
     )
     db.commit()
@@ -510,7 +533,7 @@ def prepare_asset_download(
     variant: Literal["source", "preview"],
 ) -> tuple[Iterator[bytes], str, str]:
     """Authorize organization ownership and return stream + safe filename + MIME type."""
-    _get_job_for_artwork(db, organization_id=tenant.organization.id, job_id=job_id)
+    job = _get_job_for_artwork(db, organization_id=tenant.organization.id, job_id=job_id)
     asset = _get_asset_for_job(
         db,
         organization_id=tenant.organization.id,
@@ -541,7 +564,7 @@ def prepare_asset_download(
             entity_type="artwork_asset",
             entity_id=target_asset.id,
             metadata={
-                "project_id": str(target_asset.job.project_id) if target_asset.job else None,
+                "project_id": str(job.project_id),
                 "job_id": str(job_id),
                 "asset_id": str(target_asset.id),
                 "original_filename": target_asset.original_filename,
@@ -550,5 +573,11 @@ def prepare_asset_download(
         db.commit()
 
     stream = storage.iter_chunks(target_asset.storage_key)
-    safe_download_name = target_asset.original_filename.replace('"', "")
+    safe_download_name = (
+        target_asset.original_filename.replace('"', "")
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace("/", "_")
+        .replace("\\", "_")
+    )
     return stream, target_asset.mime_type, safe_download_name

@@ -61,18 +61,33 @@ def _extract_client_key(request: Request) -> str:
     return "unknown"
 
 
-def rate_limit(bucket_name: str) -> Callable[[Request, Settings], None]:
-    """Return a FastAPI dependency enforcing rate limits on the named auth bucket."""
+def rate_limit(
+    bucket_name: str,
+    *,
+    limit_attr: str = "auth_rate_limit_requests",
+    window_attr: str = "auth_rate_limit_window_seconds",
+    scope_org_path: bool = False,
+) -> Callable[[Request, Settings], None]:
+    """Return a FastAPI dependency enforcing sliding-window rate limits per bucket & client."""
 
     def _dependency(
         request: Request,
         settings: Settings = Depends(get_settings),  # noqa: B008
     ) -> None:
         client_key = _extract_client_key(request)
+        if scope_org_path:
+            org_scope = str(request.path_params.get("organization_id") or "global")
+            bucket_key = f"{bucket_name}:{org_scope}:{client_key}"
+        else:
+            bucket_key = f"{bucket_name}:{client_key}"
+        limit = int(getattr(settings, limit_attr, settings.auth_rate_limit_requests))
+        window_seconds = int(
+            getattr(settings, window_attr, settings.auth_rate_limit_window_seconds)
+        )
         _rate_limiter.check_and_consume(
-            f"{bucket_name}:{client_key}",
-            limit=settings.auth_rate_limit_requests,
-            window_seconds=settings.auth_rate_limit_window_seconds,
+            bucket_key,
+            limit=limit,
+            window_seconds=window_seconds,
         )
 
     return _dependency

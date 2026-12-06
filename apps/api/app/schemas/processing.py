@@ -74,6 +74,8 @@ class AnalysisStartRequest(StrictInputSchema):
     target_colour_count: int | None = Field(default=None, ge=1, le=256)
     strategy: Literal["auto", "spot_graphic", "photographic"] = "auto"
     auto_colour_count: bool = False
+    perceptual_grouping: bool = False
+    exact_grouping_max_plates: int = Field(default=32, ge=8, le=64)
     source_asset_id: uuid.UUID | None = None
     ignore_transparent: bool | None = None
     ignore_border_background: bool = False

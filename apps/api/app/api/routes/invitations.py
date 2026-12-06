@@ -87,6 +87,16 @@ def list_invitations(
     "/organizations/{organization_id}/invitations",
     response_model=InvitationCreateResponse,
     status_code=201,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "admin:invite",
+                limit_attr="processing_rate_limit_requests",
+                window_attr="processing_rate_limit_window_seconds",
+                scope_org_path=True,
+            )
+        )
+    ],
 )
 def create_invitation(
     payload: InvitationCreateRequest,
@@ -110,6 +120,16 @@ def create_invitation(
             code="ALREADY_MEMBER",
             message="This user is already an active member of the organization.",
         )
+
+    pending_invites = db.scalars(
+        select(OrganizationInvitation).where(
+            OrganizationInvitation.organization_id == tenant.organization.id,
+            OrganizationInvitation.email == normalized_email,
+            OrganizationInvitation.status == InvitationStatus.PENDING,
+        )
+    ).all()
+    for stale_inv in pending_invites:
+        stale_inv.status = InvitationStatus.REVOKED
 
     roles = seed_role_catalog(db)
     role = roles[payload.role_key]

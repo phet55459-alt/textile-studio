@@ -66,9 +66,9 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
         aria-invalid={error ? true : undefined}
         aria-describedby={describedBy}
         className={cn(
-          "block min-h-[44px] w-full rounded-md border bg-surface px-3 text-sm text-ink placeholder:text-slate-400",
+          "block min-h-[44px] w-full rounded-md border bg-canvas/70 px-3 text-sm text-ink placeholder:text-muted/80",
           "disabled:cursor-not-allowed disabled:bg-subtle disabled:text-muted",
-          error ? "border-status-dangerSolid" : "border-border focus:border-accent",
+          error ? "border-status-dangerSolid" : "border-border focus:border-accent-text",
           monospace && "font-mono",
           className
         )}
@@ -136,9 +136,9 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
         aria-invalid={error ? true : undefined}
         aria-describedby={describedBy}
         className={cn(
-          "block w-full rounded-md border bg-surface px-3 py-2 text-sm text-ink placeholder:text-slate-400",
+          "block w-full rounded-md border bg-canvas/70 px-3 py-2 text-sm text-ink placeholder:text-muted/80",
           "disabled:cursor-not-allowed disabled:bg-subtle disabled:text-muted",
-          error ? "border-status-dangerSolid" : "border-border focus:border-accent",
+          error ? "border-status-dangerSolid" : "border-border focus:border-accent-text",
           className
         )}
         {...props}

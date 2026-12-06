@@ -5,6 +5,27 @@ import re
 import uuid
 from typing import Any, Literal, cast
 
+from engines.palette import (
+    EXACT_ALGORITHM_NAME,
+    EXACT_ALGORITHM_VERSION,
+    QUANTIZED_ALGORITHM_NAME,
+    QUANTIZED_ALGORITHM_VERSION,
+    ExtractionStrategy,
+    PaletteEngineError,
+    PlateViewMode,
+    SwatchMatchRef,
+    analyze_image_file,
+    build_separation_export_zip_from_file,
+    count_unique_colours_file,
+    identify_colour,
+    inspect_palette_plates_from_file,
+    recount_palette_swatches_from_file,
+    render_palette_preview_png,
+    render_plate_svg_from_file,
+    rgb_to_hex,
+    sample_pixel_from_file,
+)
+from engines.palette.analyzer import parse_hex_color
 from fastapi import BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
@@ -46,27 +67,8 @@ from app.schemas.workspace import ArtworkAssetRead
 from app.services.audit import record_audit_event
 from app.services.storage.backend import PrivateStorageBackend
 from app.services.tasks.dispatcher import TaskDispatcher
-from engines.palette import (
-    EXACT_ALGORITHM_NAME,
-    EXACT_ALGORITHM_VERSION,
-    QUANTIZED_ALGORITHM_NAME,
-    QUANTIZED_ALGORITHM_VERSION,
-    ExtractionStrategy,
-    PaletteEngineError,
-    PlateViewMode,
-    SwatchMatchRef,
-    analyze_image_file,
-    build_separation_export_zip_from_file,
-    count_unique_colours_file,
-    identify_colour,
-    inspect_palette_plates_from_file,
-    recount_palette_swatches_from_file,
-    render_palette_preview_png,
-    render_plate_svg_from_file,
-    rgb_to_hex,
-    sample_pixel_from_file,
-)
-from engines.palette.analyzer import parse_hex_color
+from app.services.tasks.reconciliation import reconcile_stale_tasks
+from app.services.workspace.revisions_service import allocate_next_revision
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +257,13 @@ def get_job_analysis_state(
 ) -> JobAnalysisStateRead:
     """Return active artwork metadata, recent analysis runs, and saved palettes for a job."""
     job = _get_scoped_job(db, organization_id=tenant.organization.id, job_id=job_id)
+    reconcile_stale_tasks(
+        db,
+        organization_id=tenant.organization.id,
+        timeout_seconds=settings.stale_task_timeout_seconds,
+        job_id=job.id,
+        task_type=ProcessingTaskType.ANALYZE_PALETTE,
+    )
     source_asset = _resolve_active_source_asset(
         db,
         organization_id=tenant.organization.id,
@@ -399,6 +408,10 @@ def execute_analysis_run(
                 else "auto"
             )
             auto_colour_count = bool(run_settings.get("auto_colour_count", False))
+            perceptual_grouping = bool(run_settings.get("perceptual_grouping", False))
+            exact_grouping_max_plates = int(
+                run_settings.get("exact_grouping_max_plates", 32)
+            )
             ignore_border_background = bool(run_settings.get("ignore_border_background", False))
             locked_hexes = [str(item) for item in run_settings.get("locked_hex_colours", [])]
             locked_names_raw = run_settings.get("locked_names", {})
@@ -435,6 +448,8 @@ def execute_analysis_run(
                     strategy=strategy_val,
                     auto_colour_count=auto_colour_count,
                     ignore_border_background=ignore_border_background,
+                    perceptual_grouping=perceptual_grouping,
+                    exact_grouping_max_plates=exact_grouping_max_plates,
                 )
 
             run.progress_percent = 80
@@ -692,6 +707,22 @@ def start_job_analysis(
                 message="Upload source artwork to this job before running colour analysis.",
             )
 
+    if (
+        source_asset.width is not None
+        and source_asset.height is not None
+        and (
+            source_asset.width <= 0
+            or source_asset.height <= 0
+            or (source_asset.width * source_asset.height) > settings.max_image_pixels
+            or source_asset.width > settings.max_image_dimension_px
+            or source_asset.height > settings.max_image_dimension_px
+        )
+    ):
+        raise BadRequestError(
+            code="ARTWORK_OUT_OF_BOUNDS",
+            message="Source artwork exceeds configured pixel or dimension safety limits.",
+        )
+
     if payload.revision_id is not None:
         revision = db.scalar(
             select(Revision).where(
@@ -784,6 +815,8 @@ def start_job_analysis(
         "mode": payload.mode.value,
         "strategy": payload.strategy,
         "auto_colour_count": payload.auto_colour_count,
+        "perceptual_grouping": payload.perceptual_grouping,
+        "exact_grouping_max_plates": payload.exact_grouping_max_plates,
         "target_colour_count": target_colour_count,
         "source_asset_id": str(source_asset.id),
         "max_exact_colours": settings.analysis_max_exact_colours,
@@ -852,8 +885,14 @@ def get_processing_run(
     *,
     tenant: TenantContext,
     run_id: uuid.UUID,
+    settings: Settings | None = None,
 ) -> ProcessingRunRead:
     """Return status and progress metadata for an organization-scoped processing run."""
+    reconcile_stale_tasks(
+        db,
+        organization_id=tenant.organization.id,
+        timeout_seconds=settings.stale_task_timeout_seconds if settings is not None else 1800,
+    )
     run = _get_scoped_run(db, organization_id=tenant.organization.id, run_id=run_id)
     return ProcessingRunRead.model_validate(run)
 
@@ -869,6 +908,12 @@ def retry_analysis_run(
     background_tasks: BackgroundTasks | None = None,
 ) -> ProcessingRunRead:
     """Reset a failed colour analysis run back to queued and schedule execution."""
+    reconcile_stale_tasks(
+        db,
+        organization_id=tenant.organization.id,
+        timeout_seconds=settings.stale_task_timeout_seconds,
+        task_type=ProcessingTaskType.ANALYZE_PALETTE,
+    )
     run = _get_scoped_run(db, organization_id=tenant.organization.id, run_id=run_id)
     if run.task_type != ProcessingTaskType.ANALYZE_PALETTE:
         raise BadRequestError(
@@ -966,6 +1011,39 @@ def update_palette(
             changed.append("is_confirmed")
 
     if changed:
+        audit_metadata: dict[str, Any] = {
+            "job_id": str(palette.job_id),
+            "palette_name": palette.name,
+            "changed_fields": changed,
+            "is_confirmed": palette.is_confirmed,
+        }
+        if "is_confirmed" in changed and palette.is_confirmed:
+            job = db.scalar(
+                select(Job).where(
+                    Job.id == palette.job_id,
+                    Job.organization_id == tenant.organization.id,
+                )
+            )
+            if job is not None:
+                selected_count = sum(1 for entry in palette.entries if entry.is_selected)
+                rev = allocate_next_revision(
+                    db,
+                    job=job,
+                    actor_user_id=tenant.auth.user.id,
+                    change_type="palette_confirmed",
+                    change_summary=(
+                        f"Confirmed palette '{palette.name}' ({selected_count} colours)"
+                    ),
+                    source_asset_id=palette.source_asset_id,
+                    source_checksum_sha256=palette.source_checksum_sha256,
+                    algorithm_name=palette.algorithm_name,
+                    algorithm_version=palette.algorithm_version,
+                    settings_json={"palette_id": str(palette.id)},
+                )
+                palette.revision_id = rev.id
+                audit_metadata["revision_id"] = str(rev.id)
+                audit_metadata["revision_number"] = rev.revision_number
+
         record_audit_event(
             db,
             organization_id=tenant.organization.id,
@@ -973,12 +1051,7 @@ def update_palette(
             action=AuditAction.PALETTE_UPDATED,
             entity_type="palette",
             entity_id=palette.id,
-            metadata={
-                "job_id": str(palette.job_id),
-                "palette_name": palette.name,
-                "changed_fields": changed,
-                "is_confirmed": palette.is_confirmed,
-            },
+            metadata=audit_metadata,
         )
         db.commit()
         db.refresh(palette)

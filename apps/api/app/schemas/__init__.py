@@ -1,6 +1,6 @@
 """Pydantic validation and serialization schemas."""
 
-from app.schemas.audit import AuditEventCreate, AuditEventRead
+from app.schemas.audit import AuditEventCreate, AuditEventRead, PaginatedAuditEventsResponse
 from app.schemas.identity import (
     MembershipCreate,
     MembershipRead,
@@ -32,9 +32,21 @@ from app.schemas.quality import (
     ApprovalCreate,
     ApprovalRead,
     ExportCreate,
+    ExportDownloadLinkRead,
+    ExportFormatCapabilityRead,
     ExportRead,
+    JobExportStateRead,
     PreflightCheckItem,
     PreflightReportRead,
+    PreflightRunRequest,
+)
+from app.schemas.revision import (
+    JobRevisionsStateRead,
+    RevisionDetailRead,
+    RevisionHistoryItemRead,
+    RevisionPaletteSummaryRead,
+    RevisionRestoreRequest,
+    RevisionRestoreResponse,
 )
 from app.schemas.separation import (
     EditOperationCreate,
@@ -84,12 +96,16 @@ __all__ = [
     "EditOperationCreate",
     "EditOperationRead",
     "ExportCreate",
+    "ExportDownloadLinkRead",
+    "ExportFormatCapabilityRead",
     "ExportRead",
     "JobAnalysisStateRead",
     "JobCreate",
     "JobCreateInProject",
     "JobDetailRead",
+    "JobExportStateRead",
     "JobRead",
+    "JobRevisionsStateRead",
     "JobSummaryRead",
     "JobUpdateRequest",
     "MembershipCreate",
@@ -97,6 +113,7 @@ __all__ = [
     "OrganizationCreate",
     "OrganizationRead",
     "OrganizationSettingsSchema",
+    "PaginatedAuditEventsResponse",
     "PaginatedJobsResponse",
     "PaginatedProjectsResponse",
     "PaletteEntriesMergeRequest",
@@ -110,6 +127,7 @@ __all__ = [
     "PlateRead",
     "PreflightCheckItem",
     "PreflightReportRead",
+    "PreflightRunRequest",
     "ProcessingRunCreate",
     "ProcessingRunRead",
     "ProjectCreate",
@@ -118,7 +136,12 @@ __all__ = [
     "ProjectSummaryRead",
     "ProjectUpdate",
     "RevisionCreate",
+    "RevisionDetailRead",
+    "RevisionHistoryItemRead",
+    "RevisionPaletteSummaryRead",
     "RevisionRead",
+    "RevisionRestoreRequest",
+    "RevisionRestoreResponse",
     "RolePermissionRead",
     "RoleRead",
     "SeparationSetCreate",

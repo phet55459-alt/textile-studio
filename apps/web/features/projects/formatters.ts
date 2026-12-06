@@ -322,11 +322,49 @@ export function describeActivityEvent(event: ActivityEventItem): ActivitySummary
         variant: "success",
         href,
       };
+    case "revision_restored":
+      return {
+        title: `Restored Rev #${String(meta["restored_from_revision_number"] ?? "?")} as Rev #${String(meta["revision_number"] ?? "?")}`,
+        detail: readMetaString(meta, "change_summary"),
+        variant: "accent",
+        href,
+      };
     case "revision_discarded":
       return {
         title: "Discarded working edit draft",
         detail: null,
         variant: "warning",
+        href,
+      };
+    case "preflight_run":
+      return {
+        title: `Ran preflight on Rev #${String(meta["revision_number"] ?? "?")}`,
+        detail: readMetaString(meta, "overall_status")
+          ? `Status: ${readMetaString(meta, "overall_status")?.toUpperCase()} (${String(meta["error_count"] ?? 0)} errors, ${String(meta["warning_count"] ?? 0)} warnings)`
+          : null,
+        variant:
+          meta["overall_status"] === "error"
+            ? "danger"
+            : meta["overall_status"] === "warning"
+              ? "warning"
+              : "success",
+        href,
+      };
+    case "export_created":
+      return {
+        title: "Queued production export deliverables",
+        detail:
+          typeof meta["revision_number"] === "number"
+            ? `Rev #${meta["revision_number"]} (${readMetaString(meta, "export_format") ?? "package"})`
+            : readMetaString(meta, "export_format"),
+        variant: "accent",
+        href,
+      };
+    case "export_downloaded":
+      return {
+        title: "Downloaded export package",
+        detail: null,
+        variant: "success",
         href,
       };
     default:

@@ -39,7 +39,7 @@ export function PageHeader({
               const isLast = idx === breadcrumbs.length - 1;
               return (
                 <li key={`${crumb.label}-${idx}`} className="flex min-w-0 items-center gap-1">
-                  {idx > 0 && <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-slate-400" />}
+                  {idx > 0 && <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-muted" />}
                   {crumb.href && !isLast ? (
                     <Link
                       href={crumb.href}

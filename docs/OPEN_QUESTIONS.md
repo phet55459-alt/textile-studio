@@ -64,9 +64,9 @@ These items come from `Master Blueprint §17, §23`, `SRS §10`, and `TAD §23`.
 | **OQ-SEC-02** | Signed download link expiry duration (shortest practical TTL) | Phase 7 / Pilot Gate |
 | **OQ-SEC-03** | Data retention durations for originals, working plates, previews, exports, audit logs, and soft-delete recovery window | Commercial Pilot (`Security §15.5`) |
 | **OQ-SEC-04** | Permanent deletion & backup-expiry workflow implementation | Commercial Pilot (`Security §11.2`) |
-| **OQ-SEC-05** | Backup frequency, encryption, RPO/RTO targets, and restore-test cadence | Commercial Pilot (`Security §11.3`) |
+| **OQ-SEC-05** | Backup frequency, encryption, RPO/RTO targets, and restore-test cadence | Commercial Pilot (`Security §11.3`) — procedure & local parity drill (`verify_backup_restore.py --local-drill`) ready in `docs/DEPLOYMENT.md §9`; schedule & RPO/RTO targets pending operator sign-off |
 | **OQ-SEC-06** | Named security incident owner, escalation path, and customer breach notification SLA | Commercial Pilot (`Security §14.2`) |
-| **OQ-SEC-07** | Cloud pilot vs private/on-prem deployment requirements (`SRS §10`, `TAD §23`) | Production / Enterprise |
+| **OQ-SEC-07** | Cloud pilot vs private/on-prem deployment requirements (`SRS §10`, `TAD §23`) | Production / Enterprise (runbook & optional Dockerfiles kept vendor-neutral in `docs/DEPLOYMENT.md`) |
 | **OQ-SEC-08** | AI artwork training consent policy & UI (must remain absent/disabled in MVP while no AI training exists — `FR-ORG-008`, `TS-094`) | R3 Only |
 
 ---

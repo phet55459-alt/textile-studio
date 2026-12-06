@@ -97,10 +97,10 @@ function safeRevoke(url: string | null) {
 
 function getBackdropClasses(backdrop: BackdropStyle): string {
   if (backdrop === "ivory") {
-    return "bg-[#FAF9F5]";
+    return "bg-[#FAF9F5] text-slate-900";
   }
   if (backdrop === "obsidian") {
-    return "bg-slate-900";
+    return "bg-slate-900 text-slate-100";
   }
   return "ts-checkerboard";
 }
@@ -161,6 +161,7 @@ export function PlateEditorWorkspace({
   const splitHexId = useId();
   const morphOpId = useId();
   const morphRadiusId = useId();
+  const canvasHelpId = useId();
 
   // Viewport geometry & unified coordinate transform (origin 0,0 across all layers)
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 680, h: 420 });
@@ -1224,8 +1225,8 @@ export function PlateEditorWorkspace({
               className={cn(
                 "min-h-[44px] rounded border px-3 text-xs font-medium transition-colors",
                 viewerLayout === modeKey
-                  ? "border-accent bg-accent text-white"
-                  : "border-border bg-surface text-ink hover:bg-bg-subtle"
+                  ? "border-accent bg-accent-solid text-white"
+                  : "border-border bg-surface text-ink hover:bg-subtle"
               )}
             >
               {label}
@@ -1311,7 +1312,7 @@ export function PlateEditorWorkspace({
       {/* FOCUSED THREE-COLUMN WORKSPACE SHELL */}
       <div className="grid gap-4 xl:grid-cols-12">
         {/* LEFT COLUMN: Editing Tools + Independent Plate List */}
-        <div className="space-y-4 xl:col-span-3">
+        <div className="min-w-0 space-y-4 xl:col-span-3">
           <div className="space-y-2 rounded-md border border-border-subtle bg-surface p-3">
             <p className="text-xs font-semibold uppercase tracking-wider text-muted">
               Workspace Tools
@@ -1348,8 +1349,8 @@ export function PlateEditorWorkspace({
                     className={cn(
                       "min-h-[44px] rounded border px-2.5 text-xs font-medium transition-colors",
                       activeTool === toolKey
-                        ? "border-accent bg-accent text-white"
-                        : "border-border bg-surface text-ink hover:bg-bg-subtle",
+                        ? "border-accent bg-accent-solid text-white"
+                        : "border-border bg-surface text-ink hover:bg-subtle",
                       disabled && "cursor-not-allowed opacity-50"
                     )}
                   >
@@ -1436,7 +1437,7 @@ export function PlateEditorWorkspace({
         </div>
 
         {/* CENTER COLUMN: Main Interactive Zoom/Pan Canvas & Status Bar */}
-        <div className="space-y-2 xl:col-span-6">
+        <div className="min-w-0 space-y-2 xl:col-span-6">
           {/* Canvas Navigation Controls */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-surface px-3 py-2 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1580,8 +1581,10 @@ export function PlateEditorWorkspace({
                       />
                     </div>
                   ) : (
-                    <div className="flex h-full items-center justify-center text-xs text-muted">
-                      {loadingImages ? "Loading composite…" : "Composite unavailable"}
+                    <div className="flex h-full items-center justify-center">
+                      <span className="rounded bg-surface/90 px-3 py-1.5 text-xs font-medium text-ink shadow-sm">
+                        {loadingImages ? "Loading composite…" : "Composite unavailable"}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -1609,10 +1612,37 @@ export function PlateEditorWorkspace({
                 </span>
               </div>
 
+              <p id={canvasHelpId} className="visually-hidden">
+                {activePlate
+                  ? `Showing ${activePlate.name} (${activePlate.colour_hex}) on ${activeSet.canvas_width} by ${activeSet.canvas_height} pixel canvas at ${Math.round(zoom * 100)}% zoom.`
+                  : `Showing composite separation canvas (${activeSet.canvas_width} by ${activeSet.canvas_height} pixels) at ${Math.round(zoom * 100)}% zoom.`}{" "}
+                Use arrow keys to pan while focused, Fit or 100% buttons to zoom, or the inspector
+                tabs to edit plate colours, visibility, morphology, and swatch regions via keyboard
+                controls.
+              </p>
+
               <div
                 ref={viewportRef}
                 role="region"
+                tabIndex={0}
                 aria-label="Interactive plate inspection and editing canvas"
+                aria-describedby={canvasHelpId}
+                onKeyDown={(e) => {
+                  const panStep = e.shiftKey ? 80 : 24;
+                  if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    setPan((prev) => ({ x: prev.x + panStep, y: prev.y }));
+                  } else if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    setPan((prev) => ({ x: prev.x - panStep, y: prev.y }));
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setPan((prev) => ({ x: prev.x, y: prev.y + panStep }));
+                  } else if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setPan((prev) => ({ x: prev.x, y: prev.y - panStep }));
+                  }
+                }}
                 onPointerDown={(e) => void handleCanvasPointerDown(e)}
                 onPointerMove={handleCanvasPointerMove}
                 onPointerUp={(e) => void handleCanvasPointerUp(e)}
@@ -1750,6 +1780,7 @@ export function PlateEditorWorkspace({
                   {/* Optimistic Stroke Preview Canvas (capped backing buffer for large images) */}
                   <canvas
                     ref={strokeCanvasRef}
+                    aria-hidden="true"
                     width={previewBufferW}
                     height={previewBufferH}
                     style={{
@@ -1802,14 +1833,14 @@ export function PlateEditorWorkspace({
               <span>Plate: {activePlate?.name ?? "None"}</span>
               <span>Tool: {TOOL_LABELS[activeTool]}</span>
               {selection?.matched && (
-                <span className="text-accent">Sel: {selection.pixel_count} px</span>
+                <span className="text-accent-text">Sel: {selection.pixel_count} px</span>
               )}
             </div>
           </div>
         </div>
 
         {/* RIGHT COLUMN: Context-Sensitive Inspector Tabs */}
-        <div className="rounded-md border border-border-subtle bg-surface p-3 xl:col-span-3">
+        <div className="min-w-0 rounded-md border border-border-subtle bg-surface p-3 xl:col-span-3">
           <Tabs
             label="Plate inspector sections"
             defaultTabId="tools"
@@ -2319,7 +2350,7 @@ export function PlateEditorWorkspace({
                       </ol>
                     ) : (
                       <div className="flex items-start gap-2 rounded border border-border-subtle bg-subtle/40 p-2.5 text-muted">
-                        <CheckCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                        <CheckCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-status-successText" />
                         <p>
                           No edits recorded on this revision yet. Generated separation baseline
                           stays preserved when editing.

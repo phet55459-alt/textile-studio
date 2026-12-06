@@ -48,7 +48,7 @@ export function ActivityTimeline({
                 {showLinks && summary.href ? (
                   <Link
                     href={summary.href}
-                    className="text-sm font-medium text-ink underline-offset-4 hover:text-accent hover:underline"
+                    className="text-sm font-medium text-ink underline-offset-4 hover:text-accent-text hover:underline"
                   >
                     {summary.title}
                   </Link>

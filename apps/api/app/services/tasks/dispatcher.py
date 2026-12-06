@@ -79,6 +79,25 @@ class TaskDispatcher:
             storage=storage,
         )
 
+    def dispatch_export_run(
+        self,
+        background_tasks: BackgroundTasks | None,
+        runner: Callable[..., Any],
+        *,
+        run_id: Any,
+        db_bind: Engine | Connection,
+        settings: Settings,
+        storage: PrivateStorageBackend,
+    ) -> None:
+        self._dispatch_run(
+            background_tasks,
+            runner,
+            run_id=run_id,
+            db_bind=db_bind,
+            settings=settings,
+            storage=storage,
+        )
+
 
 def get_task_dispatcher() -> TaskDispatcher:
     """FastAPI dependency returning the active background task dispatcher."""

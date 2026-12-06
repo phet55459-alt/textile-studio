@@ -3,7 +3,7 @@
 import uuid
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from app.core.enums import (
     AuthProvider,
@@ -22,10 +22,20 @@ from app.schemas.common import (
 
 
 class OrganizationSettingsSchema(StrictInputSchema):
-    """Configurable organization policy flags (defaults keep training off)."""
+    """Configurable organization policy flags & profile defaults (training stays off)."""
 
     allow_self_approval: bool = False
     ai_training_opt_in: bool = False
+    default_timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    workspace_notes: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def reject_unimplemented_ai_training_opt_in(self) -> "OrganizationSettingsSchema":
+        if self.ai_training_opt_in:
+            raise ValueError(
+                "AI artwork training is not implemented; training opt-in must remain disabled."
+            )
+        return self
 
 
 class UserCreate(StrictInputSchema):

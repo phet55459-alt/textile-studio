@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ErrorState, SkeletonCard } from "@/components/feedback/states";
 import { PageHeader } from "@/components/layout/page-header";
 import { ProtectedGate } from "@/components/protected-gate";
+import { WorkflowStepper, type WorkflowStepItem } from "@/components/react-bits";
 import { Badge } from "@/components/ui/badge";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -17,7 +18,9 @@ import { useToast } from "@/components/ui/toast";
 import { useAuth } from "@/features/auth/auth-context";
 import { ActivityTimeline } from "@/features/projects/activity-feed";
 import { ArtworkPanel } from "@/features/projects/artwork-panel";
+import { ExportPanel } from "@/features/projects/export-panel";
 import { PalettePanel } from "@/features/projects/palette-panel";
+import { RevisionHistoryPanel } from "@/features/projects/revision-history-panel";
 import { SeparationPanel } from "@/features/projects/separation-panel";
 import {
   formatJobStatusLabel,
@@ -72,10 +75,15 @@ function JobDetailContent() {
   const canAnalyzePalette = hasPermission("analysis:run");
   const canGenerateSeparations = hasPermission("separation:generate");
   const canEditPlates = hasPermission("plate:edit");
+  const canRunPreflight = hasPermission("preflight:run");
+  const canCreateExport = hasPermission("export:create");
+  const canDownloadExport = hasPermission("export:download");
+  const canRestoreRevision = hasPermission("revision:save");
 
   const [job, setJob] = useState<JobDetail | null>(null);
   const [activity, setActivity] = useState<ActivityEventItem[]>([]);
   const [paletteSyncVersion, setPaletteSyncVersion] = useState(0);
+  const [hasUnsavedEditorChanges, setHasUnsavedEditorChanges] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -194,6 +202,53 @@ function JobDetailContent() {
   }
 
   const statusMeta = JOB_STATUS_META[job.status];
+  const hasSource = Boolean(job.source_asset);
+  const pastDraft = job.status !== "draft";
+  const isReviewOrLater =
+    job.status === "needs_review" || job.status === "approved" || job.status === "exported";
+  const isApprovedOrExported = job.status === "approved" || job.status === "exported";
+  const isExported = job.status === "exported";
+
+  const pipelineSteps: WorkflowStepItem[] = [
+    {
+      id: "intake",
+      label: "Source Intake",
+      detail: hasSource ? `${job.source_asset?.width ?? "?"}×${job.source_asset?.height ?? "?"}` : "Attach artwork",
+      status: hasSource ? "complete" : "active",
+    },
+    {
+      id: "palette",
+      label: "Colour Palette",
+      detail: pastDraft ? "Indexed" : hasSource ? "Extract swatches" : "Pending artwork",
+      status: !hasSource ? "upcoming" : pastDraft ? "complete" : "active",
+    },
+    {
+      id: "separate",
+      label: "Plate Separation",
+      detail: isReviewOrLater ? "Masks ready" : job.status === "processing" ? "Editing / processing" : "Generate masks",
+      status: isReviewOrLater
+        ? "complete"
+        : job.status === "processing"
+          ? "active"
+          : "upcoming",
+    },
+    {
+      id: "review",
+      label: "QC Review",
+      detail: isApprovedOrExported ? "Approved" : job.status === "needs_review" ? "In review" : "Approval gate",
+      status: isApprovedOrExported
+        ? "complete"
+        : job.status === "needs_review"
+          ? "active"
+          : "upcoming",
+    },
+    {
+      id: "export",
+      label: "Deliverables",
+      detail: isExported ? "Packaged" : isApprovedOrExported ? "Ready to package" : "Preflight + PSD/ZIP",
+      status: isExported ? "complete" : job.status === "approved" ? "active" : "upcoming",
+    },
+  ];
 
   return (
     <div className="space-y-5">
@@ -244,6 +299,8 @@ function JobDetailContent() {
           </>
         }
       />
+
+      <WorkflowStepper steps={pipelineSteps} />
 
       <div className="grid gap-5 lg:grid-cols-3">
         <div className="space-y-5 lg:col-span-2">
@@ -335,7 +392,7 @@ function JobDetailContent() {
                   <dd className="mt-0.5">
                     <Link
                       href={`/projects/${job.project_id}`}
-                      className="font-medium text-ink underline-offset-4 hover:text-accent hover:underline"
+                      className="font-medium text-ink underline-offset-4 hover:text-accent-text hover:underline"
                     >
                       {job.project_name}
                     </Link>
@@ -406,15 +463,41 @@ function JobDetailContent() {
       </div>
 
       {orgId && (
-        <SeparationPanel
-          organizationId={orgId}
-          job={job}
-          canGenerateSeparations={canGenerateSeparations}
-          canEditPlates={canEditPlates}
-          canView={canViewArtwork}
-          paletteSyncVersion={paletteSyncVersion}
-          onActivityRefresh={refreshActivity}
-        />
+        <>
+          <SeparationPanel
+            organizationId={orgId}
+            job={job}
+            canGenerateSeparations={canGenerateSeparations}
+            canEditPlates={canEditPlates}
+            canView={canViewArtwork}
+            paletteSyncVersion={paletteSyncVersion}
+            onActivityRefresh={refreshActivity}
+            onUnsavedChangesChange={setHasUnsavedEditorChanges}
+          />
+          <ExportPanel
+            organizationId={orgId}
+            job={job}
+            canRunPreflight={canRunPreflight}
+            canCreateExport={canCreateExport}
+            canDownloadExport={canDownloadExport}
+            canView={canViewArtwork}
+            hasUnsavedEditorChanges={hasUnsavedEditorChanges}
+            syncVersion={paletteSyncVersion}
+            onActivityRefresh={refreshActivity}
+          />
+          <RevisionHistoryPanel
+            organizationId={orgId}
+            job={job}
+            canView={canViewArtwork}
+            canRestore={canRestoreRevision}
+            syncVersion={paletteSyncVersion}
+            onRevisionRestored={() => {
+              setHasUnsavedEditorChanges(false);
+              setPaletteSyncVersion((v) => v + 1);
+              void loadJobData();
+            }}
+          />
+        </>
       )}
 
       {orgId && (

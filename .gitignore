@@ -33,9 +33,9 @@ apps/web/next-env.d.ts
 *.tsbuildinfo
 npm-debug.log*
 
-# Local runtime storage & temporary uploads
-storage/
-apps/api/storage/
-apps/api/.storage/
-tmp/
+# Local runtime storage & temporary uploads (anchored so app/services/storage stays tracked)
+/storage/
+/apps/api/storage/
+/apps/api/.storage/
+/tmp/
 *.log

@@ -110,7 +110,7 @@ export function Tabs({
               onKeyDown={(e) => handleKeyDown(e, idx)}
               className={cn(
                 "inline-flex min-h-[44px] shrink-0 items-center gap-2 whitespace-nowrap px-3.5 py-2 text-sm font-medium transition-colors",
-                isSelected ? "text-accent" : "text-muted hover:text-ink",
+                isSelected ? "text-accent-text" : "text-muted hover:text-ink",
                 item.disabled && "cursor-not-allowed opacity-50"
               )}
             >
@@ -171,7 +171,7 @@ export function SubNavTabs({
           aria-current={item.active ? "page" : undefined}
           className={cn(
             "ts-subnav-link relative inline-flex min-h-[44px] shrink-0 items-center whitespace-nowrap px-3.5 py-2 text-sm font-medium transition-colors",
-            item.active ? "text-accent" : "text-muted hover:text-ink"
+            item.active ? "text-accent-text" : "text-muted hover:text-ink"
           )}
         >
           {item.label}

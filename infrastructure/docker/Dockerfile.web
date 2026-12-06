@@ -1,0 +1,54 @@
+# Vendor-neutral production Web container template (OQ-SEC-07: no cloud vendor assumed).
+# Build from repository root:
+#   docker build -f infrastructure/docker/Dockerfile.web \
+#     --build-arg NEXT_PUBLIC_API_BASE_URL=https://api.example.com \
+#     --build-arg NEXT_PUBLIC_APP_ENV=staging \
+#     -t textile-studio-web:latest .
+#
+# Never pass server secrets via --build-arg or NEXT_PUBLIC_* variables.
+
+FROM node:22-alpine AS builder
+
+WORKDIR /workspace/apps/web
+
+ARG NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
+ARG NEXT_PUBLIC_APP_ENV=production
+ENV NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL} \
+    NEXT_PUBLIC_APP_ENV=${NEXT_PUBLIC_APP_ENV} \
+    NEXT_TELEMETRY_DISABLED=1
+
+COPY apps/web/package.json apps/web/package-lock.json ./
+RUN npm ci
+
+COPY apps/web/next.config.ts apps/web/tsconfig.json apps/web/postcss.config.mjs apps/web/tailwind.config.ts apps/web/next-env.d.ts ./
+COPY apps/web/app ./app
+COPY apps/web/components ./components
+COPY apps/web/features ./features
+COPY apps/web/lib ./lib
+COPY apps/web/services ./services
+COPY apps/web/types ./types
+
+RUN npm run build
+
+FROM node:22-alpine AS runner
+
+WORKDIR /workspace/apps/web
+
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1 \
+    PORT=3000 \
+    HOSTNAME=0.0.0.0
+
+COPY --from=builder /workspace/apps/web/package.json ./package.json
+COPY --from=builder /workspace/apps/web/next.config.ts ./next.config.ts
+COPY --from=builder /workspace/apps/web/node_modules ./node_modules
+COPY --from=builder /workspace/apps/web/.next ./.next
+
+USER node
+
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD node -e "const port = process.env.PORT || 3000; fetch('http://127.0.0.1:' + port + '/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["sh", "-c", "exec npx next start -H ${HOSTNAME} -p ${PORT}"]

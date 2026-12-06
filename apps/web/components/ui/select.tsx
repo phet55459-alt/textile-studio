@@ -65,9 +65,9 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
           aria-invalid={error ? true : undefined}
           aria-describedby={describedBy}
           className={cn(
-            "ts-select block min-h-[44px] w-full appearance-none rounded-md border bg-surface pl-3 pr-9 text-sm text-ink",
+            "ts-select block min-h-[44px] w-full appearance-none rounded-md border bg-canvas/70 pl-3 pr-9 text-sm text-ink",
             "disabled:cursor-not-allowed disabled:bg-subtle disabled:text-muted",
-            error ? "border-status-dangerSolid" : "border-border focus:border-accent",
+            error ? "border-status-dangerSolid" : "border-border focus:border-accent-text",
             className
           )}
           {...props}

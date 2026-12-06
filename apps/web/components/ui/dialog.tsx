@@ -40,6 +40,7 @@ export function Dialog({
   className,
 }: DialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
   const descId = useId();
   const supportsClosedBy =
@@ -54,6 +55,8 @@ export function Dialog({
     if (open) {
       const alreadyOpen = dialog.hasAttribute("open");
       if (!alreadyOpen) {
+        previousFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
         if (typeof dialog.showModal === "function") {
           dialog.showModal();
         } else {
@@ -65,6 +68,11 @@ export function Dialog({
         dialog.close();
       } else {
         dialog.removeAttribute("open");
+      }
+      const previous = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (previous && previous.isConnected) {
+        previous.focus();
       }
     }
   }, [open]);
@@ -134,6 +142,7 @@ export function Dialog({
   return (
     <dialog
       ref={dialogRef}
+      aria-modal="true"
       aria-labelledby={titleId}
       aria-describedby={description ? descId : undefined}
       {...({ closedby: dismissible ? "any" : "none" } as Record<string, string>)}

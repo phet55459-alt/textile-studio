@@ -43,6 +43,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const drawerRef = useRef<HTMLDialogElement>(null);
+  const previousDrawerFocusRef = useRef<HTMLElement | null>(null);
 
   const isAuthenticated = status === "authenticated" && me !== null;
 
@@ -57,6 +58,13 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
     }
     if (drawerOpen) {
       if (!dialog.hasAttribute("open")) {
+        if (
+          !previousDrawerFocusRef.current &&
+          document.activeElement instanceof HTMLElement &&
+          !dialog.contains(document.activeElement)
+        ) {
+          previousDrawerFocusRef.current = document.activeElement;
+        }
         if (typeof dialog.showModal === "function") {
           dialog.showModal();
         } else {
@@ -68,6 +76,11 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
         dialog.close();
       } else {
         dialog.removeAttribute("open");
+      }
+      const previous = previousDrawerFocusRef.current;
+      previousDrawerFocusRef.current = null;
+      if (previous && previous.isConnected) {
+        previous.focus();
       }
     }
   }, [drawerOpen]);
@@ -197,8 +210,8 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
 
   if (!isAuthenticated) {
     return (
-      <div className="flex min-h-screen flex-col">
-        <header className="sticky top-0 z-20 border-b border-border bg-surface">
+      <div className="flex min-h-screen flex-col bg-canvas">
+        <header className="sticky top-0 z-20 border-b border-border bg-surface/95 backdrop-blur-sm">
           <div className="mx-auto flex min-h-[3.5rem] max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-2 sm:px-6">
             <Link
               href="/"
@@ -206,7 +219,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
             >
               <span
                 aria-hidden="true"
-                className="inline-flex h-7 w-7 items-center justify-center rounded bg-accent text-xs font-bold text-white"
+                className="inline-flex h-7 w-7 items-center justify-center rounded bg-accent-solid text-xs font-bold text-white shadow-sm"
               >
                 TS
               </span>
@@ -220,7 +233,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                 className={cn(
                   "inline-flex min-h-[44px] items-center rounded-md px-3 text-sm font-medium transition-colors",
                   isNavActive("/")
-                    ? "bg-accent-soft text-accent"
+                    ? "bg-accent-soft text-accent-text"
                     : "text-muted hover:bg-subtle hover:text-ink"
                 )}
               >
@@ -232,7 +245,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                 className={cn(
                   "inline-flex min-h-[44px] items-center rounded-md px-3 text-sm font-medium transition-colors",
                   isNavActive("/login")
-                    ? "bg-accent-soft text-accent"
+                    ? "bg-accent-soft text-accent-text"
                     : "text-muted hover:bg-subtle hover:text-ink"
                 )}
               >
@@ -269,7 +282,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
           >
             <span
               aria-hidden="true"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-accent text-xs font-bold text-white"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-accent-solid text-xs font-bold text-white shadow-sm"
             >
               TS
             </span>
@@ -289,7 +302,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                 className={cn(
                   "flex min-h-[44px] items-center gap-2.5 rounded-md border-l-2 px-2.5 text-sm font-medium transition-colors",
                   active
-                    ? "border-accent bg-accent-soft text-accent"
+                    ? "border-accent bg-accent-soft text-accent-text"
                     : "border-transparent text-ink-secondary hover:bg-subtle hover:text-ink",
                   sidebarCollapsed && "justify-center px-2"
                 )}
@@ -311,10 +324,10 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
         </nav>
 
         {!sidebarCollapsed && (
-          <div className="border-t border-border-subtle px-3.5 py-3 text-xs text-muted">
-            <p className="font-semibold text-ink-secondary">Prepress Shell</p>
+          <div className="mx-2.5 mb-2.5 rounded-md border border-border-subtle bg-subtle/60 px-3 py-2.5 text-xs text-muted">
+            <p className="font-semibold text-ink-secondary">Prepress Studio</p>
             <p className="mt-0.5 leading-snug">
-              Intake, colour palettes &amp; plates unlock in upcoming phases.
+              Colour palettes, plate masks, revisions &amp; layered PSD exports.
             </p>
           </div>
         )}
@@ -327,7 +340,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
             aria-expanded={!sidebarCollapsed}
             aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
             onClick={() => setSidebarCollapsed((prev) => !prev)}
-            className="min-h-[40px] justify-center text-muted"
+            className="min-h-[44px] justify-center text-muted"
           >
             {sidebarCollapsed ? (
               <SidebarExpandIcon className="h-4 w-4" />
@@ -344,6 +357,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
       {/* Mobile & tablet navigation drawer using native modal <dialog> */}
       <dialog
         ref={drawerRef}
+        aria-modal="true"
         aria-label="Navigation drawer"
         onClick={(event) => {
           if (event.target === drawerRef.current) {
@@ -358,7 +372,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
               <div className="flex items-center gap-2.5 text-sm font-semibold text-ink">
                 <span
                   aria-hidden="true"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded bg-accent text-xs font-bold text-white"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded bg-accent-solid text-xs font-bold text-white shadow-sm"
                 >
                   TS
                 </span>
@@ -401,7 +415,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                     className={cn(
                       "flex min-h-[44px] items-center gap-2.5 rounded-md border-l-2 px-3 text-sm font-medium",
                       active
-                        ? "border-accent bg-accent-soft text-accent"
+                        ? "border-accent bg-accent-soft text-accent-text"
                         : "border-transparent text-ink-secondary hover:bg-subtle hover:text-ink"
                     )}
                   >
@@ -428,7 +442,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
 
       {/* Main viewport column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 border-b border-border bg-surface">
+        <header className="sticky top-0 z-20 border-b border-border bg-surface/95 backdrop-blur-sm">
           <div className="flex min-h-[3.5rem] items-center justify-between gap-3 px-4 py-1.5 sm:px-6">
             <div className="flex min-w-0 items-center gap-2.5">
               <Button
@@ -436,7 +450,10 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                 size="icon"
                 aria-label="Open navigation menu"
                 aria-expanded={drawerOpen}
-                onClick={() => setDrawerOpen(true)}
+                onClick={(event) => {
+                  previousDrawerFocusRef.current = event.currentTarget;
+                  setDrawerOpen(true);
+                }}
                 className="lg:hidden"
               >
                 <MenuIcon className="h-4 w-4" />
@@ -448,7 +465,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
               >
                 <span
                   aria-hidden="true"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded bg-accent text-xs font-bold text-white"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded bg-accent-solid text-xs font-bold text-white shadow-sm"
                 >
                   TS
                 </span>
@@ -465,7 +482,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                         value={activeOrganization.organization_id}
                         disabled={switching}
                         onChange={(e) => void handleWorkspaceChange(e.target.value)}
-                        className="ts-select min-h-[40px] max-w-[13rem] rounded-md border border-border bg-surface px-2.5 text-sm font-medium text-ink sm:max-w-[17rem]"
+                        className="ts-select min-h-[44px] max-w-[13rem] rounded-md border border-border bg-surface px-2.5 text-sm font-medium text-ink sm:max-w-[17rem]"
                       >
                         {me.memberships.map((m) => (
                           <option key={m.organization_id} value={m.organization_id}>
@@ -496,7 +513,7 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                 triggerAriaLabel="User account menu"
                 triggerLabel={
                   <span className="flex min-w-0 items-center gap-2">
-                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent-text">
                       <UserIcon className="h-3.5 w-3.5" />
                     </span>
                     <span className="ts-truncate hidden max-w-[10rem] sm:inline">

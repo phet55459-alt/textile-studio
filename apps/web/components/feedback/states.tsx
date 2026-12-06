@@ -8,7 +8,7 @@ import { cn } from "@/lib/cn";
 /** Animated/static loading bar placeholder hidden from assistive tech inside status containers. */
 export function Skeleton({ className }: { className?: string }) {
   return (
-    <div aria-hidden="true" className={cn("animate-pulse rounded bg-slate-200/80", className)} />
+    <div aria-hidden="true" className={cn("animate-pulse rounded bg-subtle", className)} />
   );
 }
 

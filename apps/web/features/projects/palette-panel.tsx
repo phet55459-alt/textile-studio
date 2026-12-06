@@ -11,6 +11,7 @@ import {
 } from "react";
 
 import { EmptyState, ErrorState, Skeleton } from "@/components/feedback/states";
+import { StatusMark } from "@/components/react-bits";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -971,7 +972,7 @@ export function PalettePanel({
                         onChange={(e) =>
                           setExtractionStrategy(e.target.value as ExtractionStrategy)
                         }
-                        className="ts-select min-h-[38px] w-full rounded border border-border bg-surface px-2 text-xs text-ink"
+                        className="ts-select min-h-[44px] w-full rounded border border-border bg-surface px-2 text-xs text-ink"
                       >
                         <option value="auto">Auto (Spot Graphic vs Photo)</option>
                         <option value="spot_graphic">
@@ -1010,10 +1011,10 @@ export function PalettePanel({
                               setTargetColours(preset);
                             }}
                             className={cn(
-                              "min-h-[28px] rounded border px-2 text-[11px] font-medium transition-colors",
+                              "min-h-[44px] min-w-[44px] rounded border px-2 text-xs font-medium transition-colors",
                               !autoColourCount && targetColours === preset
-                                ? "border-accent bg-accent text-white"
-                                : "border-border bg-surface text-ink hover:border-accent"
+                                ? "border-accent bg-accent-solid text-white"
+                                : "border-border bg-surface text-ink hover:border-accent-text hover:bg-subtle"
                             )}
                           >
                             {preset}
@@ -1132,6 +1133,15 @@ export function PalettePanel({
               <div className="space-y-2 rounded-md border border-status-infoBorder bg-status-infoBg p-3.5">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 font-medium text-status-infoText">
+                    <StatusMark
+                      status={latestRun.status === "queued" ? "pending" : "running"}
+                      progress={
+                        latestRun.status === "running" && latestRun.progress_percent !== null
+                          ? latestRun.progress_percent / 100
+                          : undefined
+                      }
+                      size={16}
+                    />
                     <Badge variant={getRunStatusBadge(latestRun.status).variant} dot>
                       {getRunStatusBadge(latestRun.status).label}
                     </Badge>
@@ -1356,7 +1366,7 @@ export function PalettePanel({
                             setMergeSelectedIds([]);
                             setEditingEntryId(null);
                           }}
-                          className="ts-select min-h-[36px] rounded-md border border-border bg-surface px-2.5 text-xs text-ink"
+                          className="ts-select min-h-[44px] rounded-md border border-border bg-surface px-2.5 text-xs text-ink"
                         >
                           {analysisState.palettes.map((pal) => (
                             <option key={pal.id} value={pal.id}>
@@ -1395,7 +1405,8 @@ export function PalettePanel({
 
                 {(activePalette.quality_status === "warning" ||
                   activePalette.quality_status === "failed" ||
-                  (activePalette.quality_warnings && activePalette.quality_warnings.length > 0)) && (
+                  (activePalette.quality_warnings &&
+                    activePalette.quality_warnings.length > 0)) && (
                   <div
                     role="status"
                     className={cn(
@@ -1409,13 +1420,15 @@ export function PalettePanel({
                       <AlertCircleIcon className="mt-0.5 h-4 w-4 shrink-0" />
                       <div className="space-y-0.5">
                         <p className="font-medium">
-                          {activePalette.quality_warnings && activePalette.quality_warnings.length > 0
+                          {activePalette.quality_warnings &&
+                          activePalette.quality_warnings.length > 0
                             ? activePalette.quality_warnings[0]
                             : "Palette fidelity warning detected."}
                         </p>
                         {typeof activePalette.coverage_within_tolerance_percent === "number" && (
                           <p className="text-[11px] opacity-90">
-                            Within tolerance: {activePalette.coverage_within_tolerance_percent.toFixed(1)}%
+                            Within tolerance:{" "}
+                            {activePalette.coverage_within_tolerance_percent.toFixed(1)}%
                             {typeof activePalette.p95_delta_e === "number"
                               ? ` · 95th pct ΔE00 ${activePalette.p95_delta_e.toFixed(1)}`
                               : ""}
@@ -1778,7 +1791,7 @@ export function PalettePanel({
                 id="merge-target-select"
                 value={mergeTargetId}
                 onChange={(e) => setMergeTargetId(e.target.value)}
-                className="ts-select min-h-[40px] w-full rounded-md border border-border bg-surface px-2.5 text-sm text-ink"
+                className="ts-select min-h-[44px] w-full rounded-md border border-border bg-surface px-2.5 text-sm text-ink"
               >
                 {mergeCandidates.map((item) => (
                   <option key={item.id} value={item.id}>

@@ -7,6 +7,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from engines.separation import SEPARATION_ALGORITHM_VERSION
+from fastapi import BackgroundTasks, FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.config import Settings, get_settings
 from app.core.enums import AuthProvider, MembershipStatus, OrgRole
 from app.core.rate_limit import get_rate_limiter
@@ -17,13 +24,6 @@ from app.main import create_app
 from app.models import Base, Organization, OrganizationMembership, User
 from app.services.storage.backend import LocalStorageBackend, PrivateStorageBackend
 from app.services.tasks.dispatcher import TaskDispatcher, get_task_dispatcher
-from fastapi import BackgroundTasks, FastAPI
-from fastapi.testclient import TestClient
-from PIL import Image
-from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.orm import Session, sessionmaker
-
-from engines.separation import SEPARATION_ALGORITHM_VERSION
 
 
 def _make_tricolor_png_bytes() -> bytes:
@@ -518,3 +518,102 @@ def test_phase8_separation_cancellation_and_retry_recovery(sep_env: dict[str, An
         )
     finally:
         app.dependency_overrides.pop(get_task_dispatcher, None)
+
+
+def test_quantized_separation_defaults_grayscale_and_persists_speckle_cleanup(
+    sep_env: dict[str, Any],
+) -> None:
+    """Quantized runs default grayscale + 2px cleanup, expose config, and persist overrides."""
+    client: TestClient = sep_env["client"]
+    org_id: str = sep_env["org1_id"]
+
+    _login(client, "prepress@sep.test")
+    # Build smooth gradient artwork (>256 unique colours -> quantized palette)
+    grad = Image.new("RGBA", (32, 32))
+    for y in range(32):
+        for x in range(32):
+            r = int(24 + (x / 31.0) * 160)
+            g = int(54 + (y / 31.0) * 100)
+            b = int(111 - (x / 31.0) * 25)
+            grad.putpixel((x, y), (r, g, b, 255))
+    buf = io.BytesIO()
+    grad.save(buf, format="PNG")
+
+    proj = client.post(
+        f"/api/v1/organizations/{org_id}/projects",
+        json={"name": "Soft Alpha Gradient Silk"},
+    ).json()
+    job_id = client.post(
+        f"/api/v1/organizations/{org_id}/projects/{proj['id']}/jobs",
+        json={"name": "Gradient Scarf"},
+    ).json()["id"]
+    up = client.post(
+        f"/api/v1/organizations/{org_id}/jobs/{job_id}/artwork",
+        files={"file": ("gradient.png", buf.getvalue(), "image/png")},
+    )
+    assert up.status_code == 201
+    asset_id = up.json()["source_asset"]["id"]
+
+    ana = client.post(
+        f"/api/v1/organizations/{org_id}/jobs/{job_id}/analysis",
+        json={"mode": "quantized", "target_colour_count": 4, "source_asset_id": asset_id},
+    )
+    assert ana.status_code == 202
+    pal_id = client.get(f"/api/v1/organizations/{org_id}/jobs/{job_id}/analysis").json()[
+        "latest_palette"
+    ]["id"]
+    client.patch(
+        f"/api/v1/organizations/{org_id}/palettes/{pal_id}",
+        json={"is_confirmed": True},
+    )
+
+    # Check separation state exposes confirmed_palette_analysis_mode & speckle cleanup config
+    pre_state = client.get(f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations").json()
+    assert pre_state["confirmed_palette_analysis_mode"] == "quantized"
+    assert pre_state["config"]["supported_mask_representations"] == ["binary", "grayscale"]
+    assert pre_state["config"]["supported_min_speckle_px"] == [0, 2, 4, 8]
+
+    # Omit mask_representation and min_speckle_px -> auto defaults grayscale + 2px
+    r_auto = client.post(
+        f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations",
+        json={"palette_id": pal_id},
+    )
+    assert r_auto.status_code == 202
+    st_auto = client.get(f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations").json()
+    sep_auto = st_auto["active_separation_set"]
+    assert sep_auto["mask_representation"] == "grayscale"
+    assert sep_auto["settings_json"]["min_speckle_px"] == 2
+
+    # Explicit binary + 4px override persists cleanly
+    r_bin = client.post(
+        f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations",
+        json={"palette_id": pal_id, "mask_representation": "binary", "min_speckle_px": 4},
+    )
+    assert r_bin.status_code == 202
+    st_bin = client.get(f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations").json()
+    sep_bin = st_bin["active_separation_set"]
+    assert sep_bin["mask_representation"] == "binary"
+    assert sep_bin["settings_json"]["min_speckle_px"] == 4
+
+    # Out-of-bounds min_speckle_px returns 422 cleanly
+    bad = client.post(
+        f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations",
+        json={"palette_id": pal_id, "min_speckle_px": 99},
+    )
+    assert bad.status_code == 422
+
+    # exact_rgb normalizes effective mask_representation=binary & min_speckle_px=0 cleanly
+    r_exact = client.post(
+        f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations",
+        json={
+            "palette_id": pal_id,
+            "matching_rule": "exact_rgb",
+            "mask_representation": "grayscale",
+            "min_speckle_px": 4,
+            "tolerance_delta_e": None,
+        },
+    )
+    assert r_exact.status_code == 202
+    r_exact_body = r_exact.json()
+    assert r_exact_body["settings_json"]["mask_representation"] == "binary"
+    assert r_exact_body["settings_json"]["min_speckle_px"] == 0

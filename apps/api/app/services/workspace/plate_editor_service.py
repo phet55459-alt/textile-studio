@@ -5,6 +5,18 @@ import logging
 import uuid
 from typing import Any, Literal
 
+from engines.separation import (
+    EditablePlateState,
+    SeparationEngineError,
+    apply_morphology_on_mask,
+    apply_operation_to_plate_states,
+    bundle_separation_snapshot,
+    inspect_connected_region_on_mask,
+    parse_hex_to_rgb,
+    reconstruct_composite_from_mask_pngs,
+    restore_separation_snapshot,
+)
+from engines.separation.engine import CompositeMaskLayer
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
@@ -14,7 +26,6 @@ from app.core.enums import (
     AssetType,
     AuditAction,
     EditOperationType,
-    MaskRepresentation,
     PreviewStatus,
     RevisionStatus,
 )
@@ -44,18 +55,6 @@ from app.services.workspace.separation_service import (
     _serialize_separation_set,
     get_job_separation_state,
 )
-from engines.separation import (
-    EditablePlateState,
-    SeparationEngineError,
-    apply_morphology_on_mask,
-    apply_operation_to_plate_states,
-    bundle_separation_snapshot,
-    inspect_connected_region_on_mask,
-    parse_hex_to_rgb,
-    reconstruct_composite_from_mask_pngs,
-    restore_separation_snapshot,
-)
-from engines.separation.engine import CompositeMaskLayer
 
 logger = logging.getLogger(__name__)
 
@@ -254,6 +253,11 @@ def _fork_working_draft_set(
     baseline_rev_id = src_settings.get("baseline_revision_id") or str(source_set.revision_id)
     baseline_set_id = src_settings.get("baseline_set_id") or str(source_set.id)
 
+    draft_settings = dict(source_rev.settings_json or {}) if source_rev is not None else {}
+    draft_settings.pop("separation_set_id", None)
+    draft_settings["change_type"] = "edit_draft"
+    draft_settings["change_summary"] = f"Working edit draft (Rev #{int(max_rev) + 1})"
+
     new_rev = Revision(
         id=uuid.uuid4(),
         organization_id=tenant.organization.id,
@@ -267,7 +271,7 @@ def _fork_working_draft_set(
         status=RevisionStatus.DRAFT,
         algorithm_name=source_set.algorithm_name,
         algorithm_version=source_set.algorithm_version,
-        settings_json=dict(source_rev.settings_json or {}) if source_rev is not None else {},
+        settings_json=draft_settings,
         is_locked=False,
         created_by_id=tenant.auth.user.id,
     )
@@ -320,7 +324,7 @@ def _fork_working_draft_set(
         canvas_height=source_set.canvas_height,
         origin_x=source_set.origin_x,
         origin_y=source_set.origin_y,
-        mask_representation=MaskRepresentation.BINARY,
+        mask_representation=source_set.mask_representation,
         algorithm_name=source_set.algorithm_name,
         algorithm_version=source_set.algorithm_version,
         settings_json={
@@ -1199,6 +1203,13 @@ def save_separation_revision(
             cfg["origin"] = "edited_revision"
         sep_set.settings_json = cfg
         sep_set.updated_at = utcnow()
+        rev_settings = dict(sep_set.revision.settings_json or {})
+        rev_settings["change_type"] = "plate_edits_saved"
+        rev_settings["change_summary"] = (
+            f"Saved {len(active_ops)} plate edit(s) as Rev #{sep_set.revision.revision_number}"
+        )
+        rev_settings["separation_set_id"] = str(sep_set.id)
+        sep_set.revision.settings_json = rev_settings
         if payload.notes is not None and payload.notes.strip():
             sep_set.revision.notes = payload.notes.strip()
         job.current_revision_id = sep_set.revision.id

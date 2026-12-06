@@ -176,7 +176,7 @@ function ProjectsContent() {
         <div className="min-w-0 max-w-md">
           <Link
             href={`/projects/${project.id}`}
-            className="font-medium text-ink underline-offset-4 hover:text-accent hover:underline"
+            className="font-medium text-ink underline-offset-4 hover:text-accent-text hover:underline"
           >
             <TruncatedText text={project.name} />
           </Link>

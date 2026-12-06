@@ -407,4 +407,113 @@ describe("Phase 8 SeparationPanel Workflow", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Hide Deep Indigo" })).not.toBeInTheDocument();
   });
+
+  it("defaults quantized mode to soft anti-aliased grayscale with 2px speckle cleanup and persists custom choices", async () => {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/separations") && method === "GET") {
+        return new Response(
+          JSON.stringify(
+            makeSepState({
+              confirmed_palette_analysis_mode: "quantized",
+              config: {
+                matching_rules: ["exact_rgb", "nearest_cielab"],
+                default_alpha_threshold: 128,
+                max_image_pixels: 100000000,
+                max_image_dimension_px: 20000,
+                supported_mask_representation: "grayscale",
+                supported_mask_representations: ["binary", "grayscale"],
+                supported_min_speckle_px: [0, 2, 4, 8],
+                default_min_speckle_px: 2,
+                limits_provisional: true,
+              },
+            })
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/separations") && method === "POST") {
+        postedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            id: "run-soft-1",
+            organization_id: "org-1",
+            job_id: "job-1",
+            revision_id: null,
+            source_asset_id: "asset-sep-1",
+            task_type: "generate_separations",
+            status: "queued",
+            algorithm_name: "deterministic_pixel_separation",
+            algorithm_version: "2.1.0",
+            settings_json: {},
+            progress_percent: 0,
+            progress_stage: "queued",
+            retry_count: 0,
+            error_code: null,
+            error_message: null,
+            created_by_id: "u-1",
+            started_at: null,
+            completed_at: null,
+            created_at: "2026-12-04T06:00:00Z",
+            updated_at: "2026-12-04T06:00:00Z",
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+
+    render(
+      <ToastProvider>
+        <SeparationPanel
+          organizationId="org-1"
+          job={makeJob()}
+          canGenerateSeparations={true}
+          canEditPlates={true}
+          canView={true}
+        />
+      </ToastProvider>
+    );
+
+    const edgeSelect = (await screen.findByLabelText(
+      "Plate Edge & Tone Mode"
+    )) as HTMLSelectElement;
+    const speckleSelect = screen.getByLabelText("Speckle Cleanup") as HTMLSelectElement;
+    const ruleSelect = screen.getByLabelText("Pixel-to-Palette Matching Rule") as HTMLSelectElement;
+    expect(edgeSelect.value).toBe("grayscale");
+    expect(speckleSelect.value).toBe("2");
+    expect(edgeSelect.getAttribute("aria-describedby")).toBeTruthy();
+    expect(speckleSelect.getAttribute("aria-describedby")).toBeTruthy();
+
+    fireEvent.change(speckleSelect, { target: { value: "4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Generate Separation Plates" }));
+
+    await waitFor(() => {
+      expect(postedBodies.length).toBe(1);
+    });
+    expect(postedBodies[0]).toMatchObject({
+      matching_rule: "nearest_cielab",
+      mask_representation: "grayscale",
+      min_speckle_px: 4,
+    });
+
+    // Switching to exact_rgb locks and normalizes UI + submitted values to binary & 0 px
+    fireEvent.change(ruleSelect, { target: { value: "exact_rgb" } });
+    expect(edgeSelect.disabled).toBe(true);
+    expect(speckleSelect.disabled).toBe(true);
+    expect(edgeSelect.value).toBe("binary");
+    expect(speckleSelect.value).toBe("0");
+
+    fireEvent.click(screen.getByRole("button", { name: "Generate Separation Plates" }));
+    await waitFor(() => {
+      expect(postedBodies.length).toBe(2);
+    });
+    expect(postedBodies[1]).toMatchObject({
+      matching_rule: "exact_rgb",
+      mask_representation: "binary",
+      min_speckle_px: 0,
+    });
+  });
 });

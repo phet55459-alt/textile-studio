@@ -68,46 +68,46 @@
 | **FR-COL-011..012 / TS-033** | P0 / R1 | User-controlled palette reduction/quantization (`2..64` colours); explicit pixel-change notice & non-ink disclaimer; original preserved untouched | Phase 7 | **Implemented (Phase 7)** | Verified: deterministic median-cut + weighted k-means gradient tests (`test_palette_engine.py`), locked colour retention, UI warning disclosure (`palette-analysis.test.tsx`) |
 | **FR-COL-005..008 / TS-034 / TS-035** | P0 / R1 | Rename palette/swatch, edit HEX/RGB (synchronized & lock-guarded), select/deselect, merge/remove with confirmation, reorder, confirm palette | Phase 7 | **Implemented (Phase 7)** | Verified: `test_analysis_and_palette_api.py` (mutation API, coverage recalculation, lock conflicts, RBAC, org isolation, SHA-256 immutability) & `palette-analysis.test.tsx` |
 
-### 2.5 Separation Generation, Previews & Workspace Shell (Phase 5)
+### 2.5 Separation Generation, Previews & Workspace Shell (Phase 8 / Target Phase 5)
 
 | Ticket / Req ID | Priority / Rel | Description | Target Phase | Status | Required Verification / Test |
 |---|---|---|---|---|---|
-| **FR-SEP-001..003 / FR-SEP-007..011 / TS-040** | P0 / R1 | Generate 1 aligned mask/plate per selected colour; shared dimensions/origin; record algorithm version & settings | Phase 5 | Not Started | Mask invariant unit tests (identical `width`, `height`, `(0,0)` origin, mask exclusivity/coverage, error safety) |
-| **FR-SEP-004 / TS-041** | P0 / R1 | Reconstruct composite preview from plate masks + palette metadata & visibility state | Phase 5 | Not Started | Composite reconstruction unit test against source pixels on flat-colour fixtures |
-| **FR-SEP-005..006 / TS-042** | P0 / R1 | Individual plate preview, plate switching without context loss, pixel inspection | Phase 5 | Not Started | Frontend plate selector & isolated plate preview integration tests |
-| **FR-EDIT-001 / TS-043** | P0 / R1 | Three-column Separation Workspace shell (tools+plates left, canvas center, inspector right, top/bottom bars) | Phase 5 | Not Started | Component layout, keyboard focus, responsive drawer collapse & status bar tests |
+| **FR-SEP-001..003 / FR-SEP-007..011 / TS-040** | P0 / R1 | Generate 1 aligned mask/plate per selected colour; shared dimensions/origin; record algorithm version & settings | Phase 8 | **Implemented (Local Verified)** | `test_separation_engine.py`, `test_separation_api.py`, `test_e2e_critical_journeys.py` |
+| **FR-SEP-004 / TS-041** | P0 / R1 | Reconstruct composite preview from plate masks + palette metadata & visibility state | Phase 8 | **Implemented (Local Verified)** | `test_separation_engine.py`, `test_composite_quality_regression.py` |
+| **FR-SEP-005..006 / TS-042** | P0 / R1 | Individual plate preview, plate switching without context loss, pixel inspection | Phase 8 | **Implemented (Local Verified)** | `separation-panel.test.tsx`, `test_separation_api.py` |
+| **FR-EDIT-001 / TS-043** | P0 / R1 | Three-column Separation Workspace shell (tools+plates left, canvas center, inspector right, top/bottom bars) | Phase 9 | **Implemented (Local Verified)** | `plate-editor.test.tsx`, `a11y-and-responsive.test.tsx` |
 
-### 2.6 Separation Editor & Operation History (Phase 6)
-
-| Ticket / Req ID | Priority / Rel | Description | Target Phase | Status | Required Verification / Test |
-|---|---|---|---|---|---|
-| **FR-EDIT-002 / FR-EDIT-013 / TS-050** | P0 / R1 | Zoom, pan, fit-to-screen, pixel-level inspection, checkerboard/configurable transparent background | Phase 6 | Not Started | Canvas navigation tests confirming zoom/pan accuracy without per-plate transform drift |
-| **FR-EDIT-003 / TS-051** | P0 / R1 | Brush & eraser tools with adjustable size; server-confirmed pixel updates | Phase 6 | Not Started | Engine unit tests for brush/eraser masks + API/UI edit confirmation tests |
-| **FR-EDIT-004 / TS-052** | P0 / R1 | Region fill & connected-region selection (`connected_components`) with alignment preserved | Phase 6 | Not Started | Flood-fill & connected-region unit tests + invalid-selection disabled UI test |
-| **FR-EDIT-005..006 / TS-053** | P0 / R1 | Merge selected plates & split plate/colour via defined engine operation with destructive confirmation | Phase 6 | Not Started | Merge/split engine & API tests verifying dimensions/alignment & confirmation dialog |
-| **FR-EDIT-007 / TS-054** | P0 / R1 | Recolour / reassign selected region to another target plate/colour | Phase 6 | Not Started | Region reassignment tests verifying source mask subtraction & target mask addition |
-| **FR-EDIT-008..009 / TS-055 / TS-056** | P0 / R1 | Rename plate & edit swatch metadata; separate active edit plate from visibility toggle & isolation view | Phase 6 | Not Started | UI tests verifying visibility toggle does not hijack active target; invalid metadata rejection |
-| **FR-EDIT-010..015 / TS-057** | P0 / R1 | Authoritative undo/redo stack (`EditOperation` + snapshots); pending/fail states; immutable source | Phase 6 | Not Started | Operation sequence replay tests (`op1 -> op2 -> undo -> redo` pixel equality) & failed-edit stack isolation |
-
-### 2.7 Preflight, Revisions & Export Pipeline (Phase 7)
+### 2.6 Separation Editor & Operation History (Phase 9 / Target Phase 6)
 
 | Ticket / Req ID | Priority / Rel | Description | Target Phase | Status | Required Verification / Test |
 |---|---|---|---|---|---|
-| **FR-PF-001..006 / TS-060** | P0 / R1 | Check plate dimensions, alignment/origin, empty plates, unexpected colours/missing palette, optional DPI/size, tiny isolated regions/holes | Phase 7 | Not Started | Deterministic preflight engine unit tests for each check rule (pass, warning, blocking error) |
-| **FR-PF-007..010 / TS-061 / TS-062** | P0 / R1 | Preflight report UI (severity grouping, plate deep-links, rerun, non-certification notice) & export blocking gate | Phase 7 | Not Started | API/UI integration tests verifying export blocked on errors & audited warning override if configured |
-| **FR-EXP-001 / TS-070** | P0 / R1 | Export aligned individual PNG plates linked to exact revision | Phase 7 | Not Started | PNG exporter tests verifying dimensions, bit depth/channels, naming & revision linkage |
-| **FR-EXP-002 / FR-EXP-011 / TS-071** | P0 / R1 | Configurable TIFF plate export (pending confirmed contract); no unvalidated "machine-ready positive" labels | Phase 7 | Not Started | TIFF exporter unit tests (conditional on contract parameters) & copy compliance check |
-| **FR-EXP-003..005 / TS-072 / TS-073** | P0 / R1 | Async ZIP package (plates + composite + JSON/CSV manifests with job, revision, palette, dims, DPI, algo version, no secrets/paths) | Phase 7 | Not Started | ZIP integrity tests, JSON schema & CSV parsing validation, zero-secret/path assertion |
-| **FR-EXP-006..010 / TS-074** | P0 / R1 | Export queued/running/completed/failed states; authorized download via expiring private flow + audit log | Phase 7 | Not Started | Download authorization, expired-link rejection (`401/403`), and audit event tests |
-| **FR-REV-001..007 / TS-080 / TS-081** | P0 / R1 | Save/reopen revisions; `Saved/Unsaved/Saving/Save Failed` states; revision history; protect approved revisions | Phase 7 | Not Started | Revision persistence tests, save-failure state retention, approved revision immutability tests |
+| **FR-EDIT-002 / FR-EDIT-013 / TS-050** | P0 / R1 | Zoom, pan, fit-to-screen, pixel-level inspection, checkerboard/configurable transparent background | Phase 9 | **Implemented (Local Verified)** | `plate-editor.test.tsx`, `a11y-and-responsive.test.tsx` |
+| **FR-EDIT-003 / TS-051** | P0 / R1 | Brush & eraser tools with adjustable size; server-confirmed pixel updates | Phase 9 | **Implemented (Local Verified)** | `test_plate_editor_engine.py`, `test_plate_editor_api.py`, `plate-editor.test.tsx` |
+| **FR-EDIT-004 / TS-052** | P0 / R1 | Region fill & connected-region selection (`connected_components`) with alignment preserved | Phase 9 | **Implemented (Local Verified)** | `test_plate_editor_engine.py`, `test_plate_editor_api.py` |
+| **FR-EDIT-005..006 / TS-053** | P0 / R1 | Merge selected plates & split plate/colour via defined engine operation with destructive confirmation | Phase 9 | **Implemented (Local Verified)** | `test_plate_editor_engine.py`, `test_plate_editor_api.py` |
+| **FR-EDIT-007 / TS-054** | P0 / R1 | Recolour / reassign selected region to another target plate/colour | Phase 9 | **Implemented (Local Verified)** | `test_plate_editor_engine.py`, `test_plate_editor_api.py` |
+| **FR-EDIT-008..009 / TS-055 / TS-056** | P0 / R1 | Rename plate & edit swatch metadata; separate active edit plate from visibility toggle & isolation view | Phase 9 | **Implemented (Local Verified)** | `test_plate_editor_api.py`, `plate-editor.test.tsx` |
+| **FR-EDIT-010..015 / TS-057** | P0 / R1 | Authoritative undo/redo stack (`EditOperation` + snapshots); pending/fail states; immutable source | Phase 9 | **Implemented (Local Verified)** | `test_plate_editor_engine.py`, `test_plate_editor_api.py`, `plate-editor.test.tsx` |
 
-### 2.8 Pilot QA, Benchmarks & Security Gate (Phase 8)
+### 2.7 Preflight, Revisions & Export Pipeline (Phases 10–12 / Target Phase 7)
 
 | Ticket / Req ID | Priority / Rel | Description | Target Phase | Status | Required Verification / Test |
 |---|---|---|---|---|---|
-| **TS-102 / NFR-PERF-004** | P0 / R1 | Benchmark upload, analysis, separation, edit & export on representative large artwork; document safe limits | Phase 8 | Not Started | Benchmark script & report measuring runtime, peak worker RAM & browser FPS across image sizes |
-| **TS-103** | P0 / R1 | Compare generated plates against customer-approved reference separations (IoU, pixel agreement, alignment) | Phase 8 | Not Started | Automated accuracy harness running on `TS-002` reference fixtures |
-| **TS-104 / Security §15.5** | P0 / R1 | End-to-end MVP workflow + cross-tenant + RBAC + upload security + downstream software validation | Phase 8 | Not Started | Playwright full E2E suite, security regression CI suite, downstream opening verification |
+| **FR-PF-001..006 / TS-060** | P0 / R1 | Check plate dimensions, alignment/origin, empty plates, unexpected colours/missing palette, optional DPI/size, tiny isolated regions/holes | Phase 10 | **Implemented (Local Verified)** | `test_export_engine.py`, `test_export_api.py` (`PREFLIGHT_TARGET_DPI` optional until confirmed) |
+| **FR-PF-007..010 / TS-061 / TS-062** | P0 / R1 | Preflight report UI (severity grouping, plate deep-links, rerun, non-certification notice) & export blocking gate | Phase 10 | **Implemented (Local Verified)** | `test_export_api.py`, `export-panel.test.tsx` |
+| **FR-EXP-001 / TS-070** | P0 / R1 | Export aligned individual PNG plates linked to exact revision | Phase 11 | **Implemented (Local Verified)** | `test_export_engine.py`, `test_export_api.py` |
+| **FR-EXP-002 / FR-EXP-011 / TS-071** | P0 / R1 | Configurable TIFF plate export (pending confirmed contract); no unvalidated "machine-ready positive" labels | Phase 11 | **Gated (`ENABLE_TIFF_EXPORT=false`)** | Gated until `CONF-05` / `OQ-PROD-04` contract confirmation; disabled gate verified in tests |
+| **FR-EXP-003..005 / TS-072 / TS-073** | P0 / R1 | Async ZIP package (plates + composite + JSON/CSV manifests with job, revision, palette, dims, DPI, algo version, no secrets/paths) | Phase 11 | **Implemented (Local Verified)** | `test_export_engine.py`, `test_export_api.py`, `test_e2e_critical_journeys.py` |
+| **FR-EXP-006..010 / TS-074** | P0 / R1 | Export queued/running/completed/failed states; authorized download via expiring private flow + audit log | Phase 11 | **Implemented (Local Verified)** | `test_export_api.py`, `export-panel.test.tsx` |
+| **FR-REV-001..007 / TS-080 / TS-081** | P0 / R1 | Save/reopen revisions; `Saved/Unsaved/Saving/Save Failed` states; revision history; protect approved revisions | Phase 12 | **Implemented (Local Verified)** | `test_revisions_and_history_api.py`, `revision-history-panel.test.tsx` |
+
+### 2.8 Pilot QA, Benchmarks, Security Gate & Deployment Readiness (Phases 13–15 / Target Phase 8)
+
+| Ticket / Req ID | Priority / Rel | Description | Target Phase | Status | Required Verification / Test |
+|---|---|---|---|---|---|
+| **TS-102 / NFR-PERF-004** | P0 / R1 | Benchmark upload, analysis, separation, edit & export on representative large artwork; document safe limits | Phase 14 | **Complete (Synthetic Benchmarks)** | `scripts/benchmark_pipeline.py` + `docs/QA_REPORT.md` |
+| **TS-103** | P0 / R1 | Compare generated plates against customer-approved reference separations (IoU, pixel agreement, alignment) | Phase 14+ | **Blocked on External Fixtures (`TS-002`)** | Synthetic 10-class regression passes; real NDA customer fixtures pending |
+| **TS-104 / Security §15.5** | P0 / R1 | End-to-end MVP workflow + cross-tenant + RBAC + upload security + deployment readiness + downstream validation | Phases 13–15 | **Backend & Vitest Verified; Live Browser/Staging Pending** | `test_e2e_critical_journeys.py`, `test_deployment_readiness.py`, `a11y-and-responsive.test.tsx`, `docs/DEPLOYMENT.md`; Playwright & live staging remain pending |
 
 ### 2.9 Deferred Releases — R2 (Phase 9) & R3 (Phase 10)
 
@@ -121,7 +121,7 @@
 | **TS-111** | P1 / R2 | Validated spot-channel workflow (channel names, order, validated trapping/underbase/polarity) | Phase 9 | Not Started | Channel ordering & downstream RIP/Photoshop verification tests |
 | **TS-112** | P1 / R2 | Repeat inspection, seam continuity warnings & tiled preview | Phase 9 | Not Started | Edge-seam synthetic fixture & repeat tiling accuracy tests |
 | **TS-113** | P1 / R2 | Batch job processing with per-item status & isolated retry | Phase 9 | Not Started | Multi-job batch orchestration & partial-failure isolation tests |
-| **FR-EXP-012** | P1–P2 / R2 | Layered PSD & multichannel PSD exporters validated in target Photoshop/RIP versions | Phase 9 | Not Started | PSD structure tests + downstream application validation checklist |
+| **FR-EXP-012** | P1–P2 / R2 | Layered PSD & multichannel PSD exporters validated in target Photoshop/RIP versions | R2 (`psd_layered` local) | **Layered RGB PSD (`psd_layered`) Implemented Locally; Multichannel (`psd_multichannel`) Deferred** | `test_export_engine.py`, `test_export_api.py`, `export-panel.test.tsx`; Adobe Photoshop Desktop manual inspection pending |
 | **FR-ORG-008 / TS-094 / NFR-SEC-006** | P2 / R3 | Explicit organization-level AI artwork training opt-in/withdrawal & audit; hidden while no AI training exists | Phase 10 | Not Started | Default-disabled enforcement test & consent audit trail test |
 | **TS-120..124** | P2 / R3 | Colourways & palette libraries, Lab/Delta-E matching, motif/vectorization, AI cleanup suggestions, workflow integrations | Phase 10 | Not Started | Per-feature specifications, customer validation fixtures, non-authoritative AI suggestion tests |
 
@@ -136,10 +136,10 @@
 | **NFR-SEC-004** | No secrets, signed URLs, or artwork contents in logs | Phases 1–8 | **Baseline Implemented (Phase 1)** — `RedactionFilter` tested in `test_errors_and_logging.py` |
 | **NFR-SEC-005** | Authorized, short-lived signed download URLs | Phase 7, 8 | Signed link TTL expiry & permission-revocation tests |
 | **NFR-SEC-006** | No AI model training without explicit opt-in | Phases 1–10 | Policy enforcement; no training pipelines or fake toggles in R1 |
-| **NFR-SEC-007** | Retention, deletion, backup & recovery policies before prod onboarding | Phase 8 Gate | Written policies + tested DB/storage restore drill |
+| **NFR-SEC-007** | Retention, deletion, backup & recovery policies before prod onboarding | Phase 15 | **Runbook & Local Drill Ready** — `docs/DEPLOYMENT.md §§9–10`, `cleanup.py`, `verify_backup_restore.py --local-drill`; live cloud restore & `OQ-SEC-03` retention SLA pending |
 | **NFR-REL-001 / 002** | Immutable source artwork; failed tasks never corrupt source or approved revisions | Phases 3–8 | Failure-injection tests during analysis, edit & export |
 | **NFR-REL-003** | Identical canvas dimensions and pixel alignment across all plates | Phases 5, 6, 7 | Automated plate-geometry invariant assertions & preflight checks |
 | **NFR-REL-004 / 005** | Full source/revision/algorithm/settings traceability; safe errors & retry | Phases 4–7 | Metadata lineage audit & safe error response schema tests |
-| **NFR-PERF-001..004** | Async processing, responsive UI, progress/indeterminate indicators, representative benchmarks | Phases 4, 5, 7, 8 | Worker offload checks + `TS-102` benchmark report |
-| **NFR-UX-001..007** | Desktop-first workspace, tablet drawers, mobile preview/review, all UI states, exact vs quantized clarity, non-certification copy, keyboard/a11y | Phases 1, 4–8 | **Shell Baseline Implemented (Phase 4 UI)** — Responsive sidebar/drawer shell, CSS tokens, accessible primitives & states (`design-system.test.tsx`); workspace canvas/Playwright deferred to Phases 5–8 |
+| **NFR-PERF-001..004** | Async processing, responsive UI, progress/indeterminate indicators, representative benchmarks | Phases 4, 5, 7, 14 | Worker offload checks + `scripts/benchmark_pipeline.py` (`docs/QA_REPORT.md`) |
+| **NFR-UX-001..007** | Desktop-first workspace, tablet drawers, mobile preview/review, all UI states, exact vs quantized clarity, non-certification copy, keyboard/a11y | Phases 4–14 | **Vitest Verified (Phase 14)** — `design-system.test.tsx`, `a11y-and-responsive.test.tsx`, `44px` touch targets, `Dialog`/drawer focus restoration; live Chromium Playwright (`TS-104`) pending |
 | **NFR-MAINT-001..005** | Typed API client boundary, decoupled `engines/`, stable IDs & structured errors, automated testability, modular monolith | Phases 1–8 | **Baseline Implemented (Phase 1)** — `api-client.ts`, `errors.py`, `pyproject.toml`, `vitest`/`pytest` |

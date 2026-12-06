@@ -1,8 +1,8 @@
 # Textile Studio — Build Status
 
-**Last Updated:** 2026-11-29  
-**Current Phase:** Phase 9 — Separation Plate Viewer & Editor (`SRS FR-EDIT-001..015`, Verified)  
-**Overall Project State:** Live Supabase PostgreSQL (`20261129_0010`) & Auth connected; Phase 8 deterministic colour separation + Phase 9 three-column Plate Viewer & Editor (`engines/separation/editor.py`, `plate_editor_service.py`, `PlateEditorWorkspace`) with affine zoom/pan/fit/100%, active-vs-visibility separation, Brush/Eraser/Fill/Connected-Region Selection/Reassign/Merge/Split/Swatch edits, config-gated morphology (`ENABLE_PRODUCTION_SENSITIVE_PLATE_OPS=false`), bounded ZIP-snapshot Undo/Redo replay, non-destructive working drafts + Save Revision, dirty-state confirmations, and keyboard shortcuts verified cleanly across backend and Next.js builds.
+**Last Updated:** 2026-12-03  
+**Current Phase:** Phase 15+ (Deployment Readiness + Photoshop Layered RGB PSD Export Complete Locally — see [docs/DEPLOYMENT.md](DEPLOYMENT.md) and [docs/QA_REPORT.md](QA_REPORT.md))  
+**Overall Project State:** Phases 1–15 plus Photoshop-compatible Layered RGB PSD (`psd_layered`) export implemented and verified locally (`alembic` head `20261203_0012_psd_layered_export_format`): Auth/RBAC/RLS isolation, Projects/Jobs, Artwork intake & private storage, Exact & Quantized Palette Analysis, Deterministic Colour Separations, Three-Column Plate Editor & Undo/Redo, Preflight & Exports (PNG/Composite/JSON/CSV/ZIP/Layered PSD), Revisions/History/Restore, Org Admin & Audit Hardening, Stale-Task Recovery (`STALE_TASK_TIMEOUT_SECONDS`), Secret Redaction, Memory Optimization (`-24%` to `-39%` peak Python/NumPy heap), WCAG AA Touch/Focus/Canvas Hardening, Fail-Fast Staging/Production Startup Validation, `GET /api/v1/health/ready`, Sanitized Error Monitoring Hook, Temporary Storage Retention Cleanup, Isolated Backup/Restore Parity Drill, and Automated Tests.
 
 ---
 
@@ -10,19 +10,20 @@
 
 ### 1.1 Workspace Contents Observed
 - `documents/` — All 7 v1.0 specification documents (unchanged).
-- `docs/` — Phase tracking (`BUILD_STATUS.md`), architecture decisions (`DECISIONS.md`), open questions (`OPEN_QUESTIONS.md`), traceability (`REQUIREMENTS_TRACEABILITY.md`), and ERD/schema documentation (`DATABASE.md`).
-- `engines/` — Pure Python + NumPy + Pillow deterministic processing packages (`engines/palette/{analyzer,quantizer,naming,plates}.py` + `engines/separation/{engine,editor}.py`) installable cleanly via `engines/pyproject.toml`.
+- `docs/` — Phase tracking (`BUILD_STATUS.md`), architecture decisions (`DECISIONS.md`), open questions (`OPEN_QUESTIONS.md`), traceability (`REQUIREMENTS_TRACEABILITY.md`), ERD/schema documentation (`DATABASE.md`), QA/benchmark report (`QA_REPORT.md`), and deployment/ops runbook (`DEPLOYMENT.md`).
+  - `engines/`: `engines/palette/{analyzer,quantizer,naming,plates,validator}.py` + `engines/separation/{engine,editor,preflight,exporter,psd_exporter}.py` installable cleanly via `engines/pyproject.toml`.
 - `apps/api/` — FastAPI modular monolith with:
-  - `app/core/`: `config.py`, `enums.py`, `logging.py`, `errors.py`, `security.py`, `rate_limit.py`
+  - `app/core/`: `config.py`, `deployment.py`, `enums.py`, `logging.py`, `monitoring.py`, `errors.py`, `security.py`, `rate_limit.py`
   - `app/db/`: `base.py`, `session.py`, `check.py`, `seed.py`, `seed_demo.py`
-  - `app/models/` & `app/schemas/`: All entities + workspace/project/job/activity/processing/palette/separation/edit schemas
-  - `app/services/`: `audit.py`, `auth/provider.py` (`SupabaseAuthProvider` + `LocalAuthProvider`), `auth/session_service.py`, `notifications/invitations.py`, `storage/backend.py`, `tasks/dispatcher.py`, `workspace/{projects_service,artwork_inspector,artwork_service,analysis_service,separation_service,plate_editor_service}.py`
-  - `app/api/`: `dependencies/auth.py`, `routes/{health,auth,organizations,invitations,projects,artwork,palette,separations}.py`
-  - `alembic/`: migrations `0001`–`0010` (including `auth_sessions`, `organization_invitations`, RLS, `jobs.notes`, `jobs.assigned_to_id`, project/job `AuditAction`s, `artwork_assets` preview/status/active columns, `processing_runs.source_asset_id`, `palettes` provenance/metadata/confirm fields, and separation/plate-editor `AuditAction`s)
-  - `tests/`: `test_health.py`, `test_errors_and_logging.py`, `test_models_and_constraints.py`, `test_schemas.py`, `test_migrations.py`, `test_auth_and_supabase.py`, `test_rbac_and_isolation.py`, `test_projects_jobs_activity.py`, `test_artwork_upload_and_storage.py`, `test_palette_engine.py`, `test_analysis_and_palette_api.py`, `test_separation_engine.py`, `test_separation_api.py`, `test_plate_editor_engine.py`, `test_plate_editor_api.py`
-- `apps/web/` — Next.js 15 + React 19 + TypeScript (strict) + Tailwind CSS with `AuthProvider`, `AppShell`, `ProtectedGate`, `/login`, `/register`, `/accept-invitation`, `/workspaces/select`, `/dashboard`, `/projects`, `/projects/[projectId]`, `/jobs/[jobId]` (`ArtworkPanel`, `PalettePanel`, `SeparationPanel`, and `PlateEditorWorkspace` three-column plate viewer & editor), `/settings/{organization,members,audit}`, shared `features/projects/*` components, and Vitest test suite.
-- `infrastructure/docker/docker-compose.yml` — Optional PostgreSQL 16 + Redis 7 services.
-- `.env.example`, `.gitignore`, `README.md`.
+  - `app/models/` & `app/schemas/`: All 21 ORM tables + workspace/project/job/activity/processing/palette/separation/edit/preflight/export/revision schemas
+  - `app/services/`: `audit.py`, `auth/provider.py` (`SupabaseAuthProvider` + `LocalAuthProvider`), `auth/session_service.py`, `notifications/invitations.py`, `storage/{backend,cleanup}.py`, `tasks/{dispatcher,reconciliation}.py`, `workspace/{projects_service,artwork_inspector,artwork_service,analysis_service,separation_service,plate_editor_service,preflight_service,export_service,revisions_service}.py`
+  - `app/api/`: `dependencies/auth.py`, `routes/{health,auth,organizations,invitations,projects,artwork,palette,separations,exports,revisions}.py`
+  - `alembic/`: migrations `0001`–`0012` (`20261203_0012_psd_layered_export_format` head, including `auth_sessions`, `organization_invitations`, RLS on Postgres `public` tables, project/job/artwork/palette/separation/edit/revision models, audit enums, and `psd_layered` export enum)
+  - `scripts/`: `benchmark_pipeline.py`, `verify_backup_restore.py`
+  - `tests/`: 22 test modules including `test_deployment_readiness.py` and `test_e2e_critical_journeys.py`
+- `apps/web/` — Next.js 15 + React 19 + TypeScript (strict) + Tailwind CSS with hardened `next.config.ts` security headers, `AuthProvider`, `AppShell`, `ProtectedGate`, `/login`, `/register`, `/accept-invitation`, `/workspaces/select`, `/dashboard`, `/projects`, `/projects/[projectId]`, `/jobs/[jobId]` (`ArtworkPanel`, `PalettePanel`, `SeparationPanel`, `PreflightPanel`, `ExportPanel`, `RevisionHistoryPanel`, and `PlateEditorWorkspace`), `/settings/{organization,members,audit}`, shared `features/projects/*` components, and Vitest test suite (`a11y-and-responsive.test.tsx`).
+- `infrastructure/docker/` — `docker-compose.yml` (local Postgres 16 + Redis 7 dev services) plus optional vendor-neutral `Dockerfile.api` and `Dockerfile.web` (`OQ-SEC-07`).
+- `.env.example`, `.gitignore`, `.dockerignore`, `README.md`.
 
 ### 1.2 Remaining Infrastructure Deferred to Later Phases
 - `apps/workers/`, `engines/`, private storage adapters (`local` / `s3`), project/job CRUD, and artwork intake (Phase 4+).
@@ -54,22 +55,28 @@
 | **7 (Colour Analysis & Palettes)** | Image Metadata, Colour Analysis & Palettes (`TS-030`–`TS-035`, `TS-100`, `TS-101`, `FR-COL-001..012`) | Pure deterministic `engines/palette/` analyzer + median-cut k-means quantizer, async `ProcessingRun` (`queued`/`running`/`succeeded`/`failed`) + retryability, reproducibility metadata, non-ink disclaimer, interactive palette edit/rename/lock/reorder/merge/remove & UI controls | Phase 6 | **Complete** |
 | **8 (Separation & Plates)** | Separation Generation & Previews (`TS-040`–`TS-043`, `FR-SEP-001..011`) | Deterministic `exact_rgb` / `nearest_cielab` + ΔE tolerance binary masks, shared canvas `(0, 0)` alignment, async cancel/retry/failure rollback, private asset revisions, composite reconstruction & plate inspection UI | Phase 7 | **Complete** |
 | **9 (Plate Viewer & Editor)** | Separation Editor & Undo/Redo (`TS-050`–`TS-057`, `FR-EDIT-001..015`) | Three-column workspace, unified affine zoom/pan/fit/100%/overlay, brush/eraser/fill/connected-region select/reassign, merge/split/swatch edits, config-gated morphology (`ENABLE_PRODUCTION_SENSITIVE_PLATE_OPS`), snapshot undo/redo replay, non-destructive Save Revision, dirty-state guards & keyboard shortcuts | Phase 8 (`ADR-015`) | **Complete** |
-| **Next** | Preflight, Revisions & Export (`TS-060`–`TS-062`, `TS-070`–`TS-074`, `TS-080`–`TS-081`) | Structural preflight checks & export gate, save/reopen revisions & history, PNG + configurable TIFF + composite + JSON/CSV manifests + ZIP bundle, authorized expiring downloads | Phase 9; confirm export parameters (`OQ-PROD-04`) | Pending |
-| **8** | Pilot Hardening, Benchmarks & Security Gate (`TS-102`–`TS-104`) | Playwright E2E suite, cross-tenant & upload security tests, large-image memory/runtime benchmarks, reference accuracy comparison, operational readiness gate | Phase 7 + customer fixtures | Pending |
-| **9** | Production Workflow Expansion — R2 (`TS-082`–`TS-084`, `TS-093`, `TS-110`–`TS-114`) | Team review/approval UI, revision diff, member management UI, TIFF/PSD intake, factory profiles, validated spot channels, repeat inspection/tiling, batch jobs, validated PSD export | Phase 8 pilot acceptance + R2 customer confirmation | Deferred (R2) |
-| **10** | Advanced Textile Platform — R3 (`TS-094`, `TS-120`–`TS-124`) | Colourways & palette libraries, Lab/Delta-E colour management, motif/vectorization, opt-in AI cleanup suggestions, automation/integrations | Phase 9 + explicit customer scope | Deferred (R3) |
+| **10–11 (Preflight & Export)** | Structural Preflight & Export Deliverables (`TS-060`–`TS-062`, `TS-070`–`TS-074`) | Preflight checks & severity gates, PNG + composite + JSON/CSV manifests + ZIP bundles, gated TIFF/PSD options (`CONF-05`), authorized expiring signed downloads & retry | Phase 9 | **Complete** |
+| **12 (Revisions & History)** | Revision Lineage & Non-Destructive Restore (`TS-080`–`TS-081`, `FR-REV-001..007`) | Sequential immutable revisions across uploads/palettes/separations/edits/preflight/exports, timeline & activity feed, safe non-destructive restore | Phase 11 | **Complete** |
+| **13 (Org Admin & Audit)** | Organization Administration & Security Hardening (`FR-ORG-001..008`, `NFR-SEC-001..007`) | Workspace settings, member invites/roles/removal revocation, rate limiting across auth/upload/processing/export, filterable secret-free audit log | Phase 12 | **Complete** |
+| **14 (QA & Release Hardening)** | QA, Performance, Accessibility & Reliability (`NFR-PERF-001..004`, `NFR-UX-007`) | Stale-task timeout reconciliation, schema/upload bounds, URL/token log redaction, `-24%..39%` engine peak heap optimization, `Dialog`/`AppShell`/canvas a11y + `44px` touch targets, E2E & a11y test suites, benchmark report (`docs/QA_REPORT.md`) | Phase 13 | **Complete (Pilot external fixtures `TS-002` pending)** |
+| **15 (Deployment & Production Readiness)** | Configuration, Readiness, Backup Drill & Runbooks (`NFR-SEC-007`, `TAD §§14–21`) | Synced `.env.example`, startup config guard (`deployment.py`), `TrustedHostMiddleware`, `/api/v1/health/ready`, sanitized error monitoring hook (`monitoring.py`), `.tmp` retention cleanup (`cleanup.py`), `verify_backup_restore.py` parity drill, Next.js security headers, optional vendor-neutral Dockerfiles, and `docs/DEPLOYMENT.md` | Phase 14 | **Complete locally (Live cloud staging checks require target env/credentials)** |
+| **R2** | Production Workflow Expansion (`TS-082`–`TS-084`, `TS-093`, `TS-110`–`TS-114`) | Team review/approval UI, revision diff, TIFF/PSD intake, factory profiles, validated spot channels, repeat inspection/tiling, batch jobs, validated PSD export | Pilot acceptance + R2 customer confirmation | Deferred (R2) |
+| **R3** | Advanced Textile Platform (`TS-094`, `TS-120`–`TS-124`) | Colourways & palette libraries, Lab/Delta-E colour management, motif/vectorization, opt-in AI cleanup suggestions, automation/integrations | R2 + explicit customer scope | Deferred (R3) |
 
 ---
 
-## 3. Active Blockers Before Next Phase
+## 3. Active Blockers Before Pilot Onboarding
 
-1. **Scoped Project Sharing Policy (`OQ-AUTH-03`):** Confirm whether `Designer`/`Prepress`/`Viewer` access all organization projects or require explicit per-project assignment before Project CRUD (`TS-020`).
+1. **External Customer Inputs (`TS-001..004`, `CONF-05`, `OQ-PROD-04..06`):** Customer sample artwork fixtures + reference separations (`TS-002`, `TS-103`), confirmed TIFF parameters (`enable_tiff_export`), target DPI rules (`preflight_target_dpi`), and signed-URL TTL (`OQ-SEC-02`) remain to be confirmed at pilot kickoff.
+2. **Staging Browser & Infra Gate (`TS-104`, `OQ-SEC-03..06`, `OQ-TECH-04`):** Install/run Playwright live Chromium E2E checks, Redis/worker broker (if moving beyond single-node FastAPI `BackgroundTasks`), and Supabase Storage/DB backup restore drills before customer data onboarding.
 
 ---
 
-## 4. Test & Verification Status
+## 4. Test & Verification Status (Phases 14–15+)
 
-- **Backend Lint & Type-Check:** `ruff format --check engines apps/api` (`95` files already formatted), `ruff check engines apps/api` (`All checks passed!`), `mypy engines apps/api/app` (`0` issues in `70` source files) — **Passing**.
-- **Backend Tests (`pytest`):** **70 passed, 2 warnings** in `68.20s` (including all Phase 1–8 suites plus `test_plate_editor_engine.py` and `test_plate_editor_api.py` verifying brush/erase/fill bounds, connected-region selection & reassignment, split/merge/swatch edits, snapshot ZIP undo/redo replay, non-destructive working draft fork & save/discard, config-gated morphology (`ENABLE_PRODUCTION_SENSITIVE_PLATE_OPS`), Viewer RBAC, and tenant isolation) — **Passing**.
-- **Frontend Lint, Format, Type-Check & Build:** Prettier check (`All matched files use Prettier code style!`), `next lint` (`No ESLint warnings or errors`), `tsc --noEmit`, and `next build` (`14/14` static/dynamic routes compiled cleanly in `3.4s`) — **Passing**.
-- **Frontend Tests (`vitest`):** **33 passed** across `8` test files in `11.86s` (`smoke.test.tsx`: 3; `auth.test.tsx`: 5; `design-system.test.tsx`: 4; `projects-jobs.test.tsx`: 4; `artwork-upload.test.tsx`: 2; `palette-analysis.test.tsx`: 9; `separation-panel.test.tsx`: 3; `plate-editor.test.tsx`: 3 covering canvas coordinate math, brush edit serialization, dirty-state warnings, undo/redo, save/reload, production gating, and Viewer restrictions) — **Passing**.
+- **Backend Lint & Type-Check:** `ruff` (`All checks passed!` across modified engine/API/migration/script targets and edited tests) and `mypy` (`Success: no issues found in 83 source files`) — **Passing**.
+- **Backend Tests (`pytest`):** **`112 passed, 2 warnings` in `108.92s`** across `22` test files (`apps/api/tests/`) including Layered RGB PSD engine/API tests, `test_deployment_readiness.py`, and `test_e2e_critical_journeys.py` — **Passing**.
+- **Deployment CLI & Smoke Checks:** `python -m app.core.deployment --check`, `python -m app.services.storage.cleanup` (dry-run), `python apps/api/scripts/verify_backup_restore.py --local-drill` (`alembic_head=20261203_0012`, `21` tables, `0` checksum mismatches), and isolated local `uvicorn` HTTP `/api/v1/health` + `/api/v1/health/ready` checks — **Passing**.
+- **Frontend Lint, Type-Check, Tests & Build:** `tsc --noEmit` (`0` errors), `next lint` (`No ESLint warnings or errors`), `vitest` (**`12` files / `50` tests passed** in `11.99s`), and `next build` (`Next.js 15.5.29`, `14/14` routes compiled cleanly with hardened security headers in `next.config.ts`) — **Passing**.
+- **Adobe Photoshop Desktop & Live Cloud Staging (`NOT VERIFIED`):** Manual opening of generated `.psd` files in Adobe Photoshop Desktop (`FR-EXP-012`), external staging database migration, live Supabase private storage SSE/RLS verification, Playwright Chromium E2E (`TS-104`), and live remote restore remain unverified until opened in Photoshop Desktop / target environment credentials are supplied (`docs/DEPLOYMENT.md §§4–14`).
+- **QA & Deployment Docs:** See [QA_REPORT.md](QA_REPORT.md) and [DEPLOYMENT.md](DEPLOYMENT.md).

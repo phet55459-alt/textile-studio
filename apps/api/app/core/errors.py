@@ -9,7 +9,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.core.config import get_settings
 from app.core.logging import request_id_ctx
+from app.core.monitoring import report_unexpected_error
 
 logger = logging.getLogger(__name__)
 
@@ -206,8 +208,16 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(Exception)
-    async def handle_unexpected_error(_: Request, exc: Exception) -> JSONResponse:
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled application error: %s", type(exc).__name__)
+        settings_provider = request.app.dependency_overrides.get(get_settings, get_settings)
+        report_unexpected_error(
+            exc=exc,
+            request_id=request_id_ctx.get(),
+            route=request.url.path,
+            method=request.method,
+            settings=settings_provider(),
+        )
         return _error_response(
             status_code=500,
             code="INTERNAL_ERROR",

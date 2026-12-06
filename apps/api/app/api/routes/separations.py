@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies.auth import TenantContext, require_permission
 from app.core.config import Settings, get_settings
 from app.core.enums import PermissionCode
+from app.core.rate_limit import rate_limit
 from app.db.session import get_db
 from app.schemas.processing import ProcessingRunRead
 from app.schemas.separation import (
@@ -72,6 +73,16 @@ def read_job_separation_state(
     "/organizations/{organization_id}/jobs/{job_id}/separations",
     response_model=ProcessingRunRead,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "processing:separation",
+                limit_attr="processing_rate_limit_requests",
+                window_attr="processing_rate_limit_window_seconds",
+                scope_org_path=True,
+            )
+        )
+    ],
 )
 def enqueue_job_separation(
     job_id: uuid.UUID,
@@ -117,6 +128,16 @@ def cancel_job_separation_run(
 @router.post(
     "/organizations/{organization_id}/jobs/{job_id}/separations/runs/{run_id}/retry",
     response_model=ProcessingRunRead,
+    dependencies=[
+        Depends(
+            rate_limit(
+                "processing:separation_retry",
+                limit_attr="processing_rate_limit_requests",
+                window_attr="processing_rate_limit_window_seconds",
+                scope_org_path=True,
+            )
+        )
+    ],
 )
 def retry_job_separation_run(
     job_id: uuid.UUID,

@@ -17,8 +17,8 @@ from app.api.dependencies.auth import (
     verify_csrf_protection,
 )
 from app.core.config import Settings, get_settings
-from app.core.enums import AuditAction, MembershipStatus, OrgRole
-from app.core.errors import ForbiddenError, UnauthorizedError
+from app.core.enums import AuditAction, AuditActorType, AuditOutcome, MembershipStatus, OrgRole
+from app.core.errors import AppError, ForbiddenError, UnauthorizedError
 from app.core.rate_limit import rate_limit
 from app.core.security import hash_token, verify_token_hash
 from app.db.seed import seed_role_catalog
@@ -139,6 +139,49 @@ def get_auth_public_config(
     )
 
 
+def _record_auth_security_event(
+    db: Session,
+    *,
+    email: str,
+    event_name: str,
+    outcome: AuditOutcome,
+    user: User | None = None,
+    active_organization_id: uuid.UUID | None = None,
+    auth_provider: str | None = None,
+    client_ip: str | None = None,
+    session_id: uuid.UUID | None = None,
+) -> None:
+    """Record secret-free auth lifecycle security events inside relevant active orgs."""
+    target_user = user
+    if target_user is None:
+        target_user = db.scalar(select(User).where(User.email == email.lower()))
+    if target_user is None:
+        return
+    org_id = active_organization_id
+    if org_id is None:
+        memberships = resolve_active_memberships(db, target_user.id)
+        org_id = pick_active_organization_id(memberships)
+        if org_id is None and memberships:
+            org_id = memberships[0].organization_id
+    if org_id is None:
+        return
+    record_audit_event(
+        db,
+        organization_id=org_id,
+        actor_user_id=target_user.id,
+        actor_type=AuditActorType.USER,
+        action=AuditAction.SECURITY_EVENT,
+        outcome=outcome,
+        entity_type="auth_session",
+        entity_id=session_id,
+        metadata={
+            "event": event_name,
+            "auth_provider": auth_provider,
+            "client_ip": client_ip,
+        },
+    )
+
+
 @router.post(
     "/auth/login",
     response_model=AuthActionResponse,
@@ -152,13 +195,25 @@ def login(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AuthActionResponse:
     """Authenticate credentials via the configured provider and issue HTTP-only cookies."""
+    client_ip = request.client.host if request.client else None
     provider = get_auth_provider(settings=settings, session=db)
-    identity = provider.authenticate(email=payload.email, password=payload.password)
-    user = sync_authenticated_user(db, identity)
+    try:
+        identity = provider.authenticate(email=payload.email, password=payload.password)
+        user = sync_authenticated_user(db, identity)
+    except AppError:
+        _record_auth_security_event(
+            db,
+            email=payload.email,
+            event_name="login_failed",
+            outcome=AuditOutcome.FAILURE,
+            auth_provider=settings.auth_provider,
+            client_ip=client_ip,
+        )
+        db.commit()
+        raise
 
     memberships = resolve_active_memberships(db, user.id)
     active_org_id = pick_active_organization_id(memberships)
-    client_ip = request.client.host if request.client else None
     auth_session, raw_access, raw_refresh, raw_csrf = create_auth_session(
         db,
         user=user,
@@ -166,6 +221,17 @@ def login(
         settings=settings,
         user_agent=request.headers.get("User-Agent"),
         ip_address=client_ip,
+    )
+    _record_auth_security_event(
+        db,
+        email=user.email,
+        event_name="login_succeeded",
+        outcome=AuditOutcome.SUCCESS,
+        user=user,
+        active_organization_id=active_org_id,
+        auth_provider=identity.provider.value,
+        client_ip=client_ip,
+        session_id=auth_session.id,
     )
     db.commit()
 
@@ -318,10 +384,41 @@ def refresh_session(
     ):
         raise ForbiddenError(code="CSRF_FAILED", message="Invalid or missing CSRF token.")
 
-    new_session, user, raw_access, next_refresh, raw_csrf = rotate_auth_session(
+    try:
+        new_session, user, raw_access, next_refresh, raw_csrf = rotate_auth_session(
+            db,
+            raw_refresh_token=raw_refresh,
+            settings=settings,
+        )
+    except UnauthorizedError as exc:
+        if existing_session is not None and existing_session.active_organization_id is not None:
+            user_row = db.get(User, existing_session.user_id)
+            if user_row is not None:
+                _record_auth_security_event(
+                    db,
+                    email=user_row.email,
+                    event_name="session_refresh_rejected",
+                    outcome=AuditOutcome.DENIED
+                    if exc.code == "SESSION_REVOKED"
+                    else AuditOutcome.FAILURE,
+                    user=user_row,
+                    active_organization_id=existing_session.active_organization_id,
+                    auth_provider=settings.auth_provider,
+                    client_ip=request.client.host if request.client else None,
+                    session_id=existing_session.id,
+                )
+                db.commit()
+        raise
+    _record_auth_security_event(
         db,
-        raw_refresh_token=raw_refresh,
-        settings=settings,
+        email=user.email,
+        event_name="session_refreshed",
+        outcome=AuditOutcome.SUCCESS,
+        user=user,
+        active_organization_id=new_session.active_organization_id,
+        auth_provider=user.auth_provider.value,
+        client_ip=request.client.host if request.client else None,
+        session_id=new_session.id,
     )
     db.commit()
 
@@ -355,6 +452,15 @@ def logout(
     """Revoke the active server session and clear auth cookies."""
     if auth.session is not None:
         revoke_session(db, auth.session)
+        _record_auth_security_event(
+            db,
+            email=auth.user.email,
+            event_name="logout",
+            outcome=AuditOutcome.SUCCESS,
+            user=auth.user,
+            active_organization_id=auth.active_organization_id,
+            session_id=auth.session.id,
+        )
         db.commit()
     _clear_auth_cookies(response, settings)
     return {"status": "logged_out"}

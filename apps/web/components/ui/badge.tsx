@@ -6,7 +6,7 @@ export type BadgeVariant = "neutral" | "accent" | "success" | "warning" | "dange
 
 const BADGE_CLASSES: Record<BadgeVariant, string> = {
   neutral: "border-border-subtle bg-subtle text-ink-secondary",
-  accent: "border-accent-border bg-accent-soft text-accent",
+  accent: "border-accent-border bg-accent-soft text-accent-text",
   success: "border-status-successBorder bg-status-successBg text-status-successText",
   warning: "border-status-warningBorder bg-status-warningBg text-status-warningText",
   danger: "border-status-dangerBorder bg-status-dangerBg text-status-dangerText",
@@ -14,12 +14,12 @@ const BADGE_CLASSES: Record<BadgeVariant, string> = {
 };
 
 const DOT_CLASSES: Record<BadgeVariant, string> = {
-  neutral: "bg-slate-500",
-  accent: "bg-accent",
-  success: "bg-emerald-600",
-  warning: "bg-amber-600",
-  danger: "bg-rose-600",
-  info: "bg-blue-600",
+  neutral: "bg-slate-400",
+  accent: "bg-accent-text",
+  success: "bg-emerald-400",
+  warning: "bg-amber-400",
+  danger: "bg-rose-400",
+  info: "bg-blue-400",
 };
 
 export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {

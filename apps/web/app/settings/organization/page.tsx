@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Checkbox, Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { useToast } from "@/components/ui/toast";
 import { useAuth } from "@/features/auth/auth-context";
 import {
@@ -18,6 +19,16 @@ import {
 } from "@/services/api-client";
 import type { OrganizationDetail } from "@/types/api";
 
+const TIMEZONE_OPTIONS = [
+  { value: "UTC", label: "UTC (Coordinated Universal Time)" },
+  { value: "Asia/Kolkata", label: "Asia/Kolkata (IST)" },
+  { value: "Europe/London", label: "Europe/London (GMT/BST)" },
+  { value: "Europe/Paris", label: "Europe/Paris (CET/CEST)" },
+  { value: "America/New_York", label: "America/New_York (ET)" },
+  { value: "America/Los_Angeles", label: "America/Los_Angeles (PT)" },
+  { value: "Asia/Tokyo", label: "Asia/Tokyo (JST)" },
+];
+
 function OrganizationSettingsContent() {
   const { activeOrganization, workspaceRevision, refreshSession } = useAuth();
   const toast = useToast();
@@ -25,6 +36,8 @@ function OrganizationSettingsContent() {
   const [org, setOrg] = useState<OrganizationDetail | null>(null);
   const [name, setName] = useState("");
   const [allowSelfApproval, setAllowSelfApproval] = useState(false);
+  const [defaultTimezone, setDefaultTimezone] = useState("UTC");
+  const [workspaceNotes, setWorkspaceNotes] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -41,6 +54,8 @@ function OrganizationSettingsContent() {
       setOrg(data);
       setName(data.name);
       setAllowSelfApproval(Boolean(data.settings_json.allow_self_approval));
+      setDefaultTimezone(data.settings_json.default_timezone || "UTC");
+      setWorkspaceNotes(data.settings_json.workspace_notes ?? "");
     } catch (error) {
       setErrorMsg(
         error instanceof ApiClientError ? error.message : "Failed to load organization settings."
@@ -68,9 +83,15 @@ function OrganizationSettingsContent() {
         settings_json: {
           allow_self_approval: allowSelfApproval,
           ai_training_opt_in: false,
+          default_timezone: defaultTimezone || "UTC",
+          workspace_notes: workspaceNotes.trim() || null,
         },
       });
       setOrg(updated);
+      setName(updated.name);
+      setAllowSelfApproval(Boolean(updated.settings_json.allow_self_approval));
+      setDefaultTimezone(updated.settings_json.default_timezone || "UTC");
+      setWorkspaceNotes(updated.settings_json.workspace_notes ?? "");
       await refreshSession();
       setMessage("Organization settings saved.");
       toast.success("Organization settings saved.");
@@ -130,6 +151,30 @@ function OrganizationSettingsContent() {
                 minLength={2}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+              />
+
+              <Select
+                id="org-timezone"
+                name="default_timezone"
+                label="Default workspace timezone"
+                value={defaultTimezone}
+                onChange={(e) => setDefaultTimezone(e.target.value)}
+                options={
+                  TIMEZONE_OPTIONS.some((item) => item.value === defaultTimezone)
+                    ? TIMEZONE_OPTIONS
+                    : [{ value: defaultTimezone, label: defaultTimezone }, ...TIMEZONE_OPTIONS]
+                }
+              />
+
+              <Input
+                id="org-notes"
+                name="workspace_notes"
+                label="Workspace studio notes (optional)"
+                type="text"
+                maxLength={500}
+                placeholder="Shift schedule, prepress contact notes, or workspace guidance"
+                value={workspaceNotes}
+                onChange={(e) => setWorkspaceNotes(e.target.value)}
               />
 
               <Checkbox

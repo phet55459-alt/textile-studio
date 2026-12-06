@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { EmptyState, ErrorState, SkeletonCard } from "@/components/feedback/states";
+import { StatusMark } from "@/components/react-bits";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -22,6 +23,7 @@ import {
 import type {
   JobDetail,
   JobSeparationState,
+  MaskRepresentation,
   ProcessingRunItem,
   SeparationMatchingRule,
   SeparationSetDetail,
@@ -35,6 +37,7 @@ export interface SeparationPanelProps {
   canView: boolean;
   paletteSyncVersion?: number;
   onActivityRefresh?: () => void;
+  onUnsavedChangesChange?: (dirty: boolean) => void;
 }
 
 function getRunBadge(status: ProcessingRunItem["status"]): {
@@ -73,6 +76,7 @@ export function SeparationPanel({
   canView,
   paletteSyncVersion = 0,
   onActivityRefresh,
+  onUnsavedChangesChange,
 }: SeparationPanelProps) {
   const toast = useToast();
   const toastRef = useRef(toast);
@@ -82,14 +86,23 @@ export function SeparationPanel({
 
   const matchingRuleId = useId();
   const toleranceId = useId();
+  const maskModeId = useId();
+  const maskModeDescId = useId();
+  const speckleCleanupId = useId();
+  const speckleCleanupDescId = useId();
 
   const [sepState, setSepState] = useState<JobSeparationState | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [matchingRule, setMatchingRule] = useState<SeparationMatchingRule>("nearest_cielab");
+  const [maskRepresentation, setMaskRepresentation] = useState<MaskRepresentation>("grayscale");
+  const [minSpecklePx, setMinSpecklePx] = useState<number>(2);
   const [toleranceChoice, setToleranceChoice] = useState<string>("none");
   const [ignoreTransparent, setIgnoreTransparent] = useState<boolean>(true);
+  const userTouchedRuleRef = useRef(false);
+  const userTouchedMaskRef = useRef(false);
+  const userTouchedSpeckleRef = useRef(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -101,6 +114,11 @@ export function SeparationPanel({
   const [hasUnsavedEditorChanges, setHasUnsavedEditorChanges] = useState(false);
   const [confirmRegenOpen, setConfirmRegenOpen] = useState(false);
 
+  useEffect(() => {
+    const dirtyFromSet = Boolean(activeSet?.has_unsaved_edits || activeSet?.is_working_draft);
+    onUnsavedChangesChange?.(hasUnsavedEditorChanges || dirtyFromSet);
+  }, [activeSet, hasUnsavedEditorChanges, onUnsavedChangesChange]);
+
   const loadSeparationState = useCallback(async () => {
     if (!canView) {
       setLoading(false);
@@ -110,6 +128,30 @@ export function SeparationPanel({
     try {
       const data = await getJobSeparationState(organizationId, job.id);
       setSepState(data);
+      if (!userTouchedRuleRef.current && data.active_separation_set?.settings_json?.matching_rule) {
+        const savedRule = data.active_separation_set.settings_json.matching_rule;
+        if (savedRule === "exact_rgb" || savedRule === "nearest_cielab") {
+          setMatchingRule(savedRule);
+        }
+      }
+      if (!userTouchedMaskRef.current) {
+        if (data.active_separation_set) {
+          setMaskRepresentation(data.active_separation_set.mask_representation);
+        } else if (data.confirmed_palette_analysis_mode === "exact") {
+          setMaskRepresentation("binary");
+        } else {
+          setMaskRepresentation("grayscale");
+        }
+      }
+      if (!userTouchedSpeckleRef.current) {
+        if (data.active_separation_set && typeof data.active_separation_set.settings_json?.min_speckle_px === "number") {
+          setMinSpecklePx(Number(data.active_separation_set.settings_json.min_speckle_px));
+        } else if (data.confirmed_palette_analysis_mode === "exact") {
+          setMinSpecklePx(0);
+        } else {
+          setMinSpecklePx(data.config.default_min_speckle_px ?? 2);
+        }
+      }
       if (data.active_separation_set) {
         const nextSet = data.active_separation_set;
         setActiveSet((prev) => {
@@ -203,9 +245,13 @@ export function SeparationPanel({
     setSubmitError(null);
     const parsedTol = toleranceChoice === "none" ? null : Number.parseFloat(toleranceChoice);
     try {
+      const effectiveMask = matchingRule === "exact_rgb" ? "binary" : maskRepresentation;
+      const effectiveSpeckle = matchingRule === "exact_rgb" ? 0 : minSpecklePx;
       const run = await startJobSeparation(organizationId, job.id, {
         palette_id: sepState?.confirmed_palette_id ?? null,
         matching_rule: matchingRule,
+        mask_representation: effectiveMask,
+        min_speckle_px: effectiveSpeckle,
         tolerance_delta_e: parsedTol !== null && Number.isFinite(parsedTol) ? parsedTol : null,
         ignore_transparent: ignoreTransparent,
         idempotency_key: makeSepIdempotencyKey(),
@@ -322,6 +368,7 @@ export function SeparationPanel({
   function handleSeparationStateReplaced(nextState: JobSeparationState) {
     setSepState(nextState);
     setActiveSet(nextState.active_separation_set);
+    onActivityRefreshRef.current?.();
   }
 
   if (!canView) {
@@ -352,7 +399,7 @@ export function SeparationPanel({
     <Card>
       <CardHeader
         title="Separation Engine & Plate Workspace"
-        description="Generate aligned per-colour binary masks linked to your confirmed palette, then inspect and edit plates non-destructively."
+        description="Generate aligned soft anti-aliased or solid spot masks linked to your confirmed palette, then inspect and edit plates non-destructively."
         actions={
           runBadge ? (
             <Badge variant={runBadge.variant} dot>
@@ -407,7 +454,21 @@ export function SeparationPanel({
                 id={matchingRuleId}
                 value={matchingRule}
                 disabled={!canGenerateSeparations || activeRunBusy || submitting}
-                onChange={(e) => setMatchingRule(e.target.value as SeparationMatchingRule)}
+                onChange={(e) => {
+                  const nextRule = e.target.value as SeparationMatchingRule;
+                  userTouchedRuleRef.current = true;
+                  setMatchingRule(nextRule);
+                  if (!userTouchedMaskRef.current) {
+                    setMaskRepresentation(nextRule === "exact_rgb" ? "binary" : "grayscale");
+                  }
+                  if (!userTouchedSpeckleRef.current) {
+                    setMinSpecklePx(
+                      nextRule === "exact_rgb"
+                        ? 0
+                        : (sepState?.config.default_min_speckle_px ?? 2)
+                    );
+                  }
+                }}
                 className="ts-select min-h-[44px] w-full rounded border border-border bg-surface px-2.5 text-xs text-ink"
               >
                 <option value="nearest_cielab">
@@ -433,6 +494,70 @@ export function SeparationPanel({
                 <option value="5.0">Balanced (ΔE ≤ 5.0)</option>
                 <option value="12.0">Broad (ΔE ≤ 12.0)</option>
               </select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor={maskModeId} className="block text-xs font-medium text-ink">
+                Plate Edge & Tone Mode
+              </label>
+              <select
+                id={maskModeId}
+                aria-describedby={maskModeDescId}
+                value={matchingRule === "exact_rgb" ? "binary" : maskRepresentation}
+                disabled={!canGenerateSeparations || activeRunBusy || submitting || matchingRule === "exact_rgb"}
+                onChange={(e) => {
+                  userTouchedMaskRef.current = true;
+                  setMaskRepresentation(e.target.value as MaskRepresentation);
+                }}
+                className="ts-select min-h-[44px] w-full rounded border border-border bg-surface px-2.5 text-xs text-ink"
+              >
+                <option value="grayscale">
+                  Simulated Process / Soft Anti-Aliased (0–255 smooth sub-pixel edges)
+                </option>
+                <option value="binary">
+                  Solid Spot Ink (0 / 255 crisp solid edges)
+                </option>
+              </select>
+              <p id={maskModeDescId} className="text-[11px] text-muted">
+                {matchingRule === "exact_rgb"
+                  ? "Exact RGB Match strictly outputs solid 0/255 indexed masks."
+                  : maskRepresentation === "grayscale"
+                    ? "Recommended for complex florals & gradients — eliminates jagged binary steps."
+                    : "Best for flat indexed vector artwork or strict solid spot films."}
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor={speckleCleanupId} className="block text-xs font-medium text-ink">
+                Speckle Cleanup
+              </label>
+              <select
+                id={speckleCleanupId}
+                aria-describedby={speckleCleanupDescId}
+                value={matchingRule === "exact_rgb" ? "0" : String(minSpecklePx)}
+                disabled={!canGenerateSeparations || activeRunBusy || submitting || matchingRule === "exact_rgb"}
+                onChange={(e) => {
+                  userTouchedSpeckleRef.current = true;
+                  const parsed = Number.parseInt(e.target.value, 10);
+                  setMinSpecklePx(Number.isFinite(parsed) ? parsed : 2);
+                }}
+                className="ts-select min-h-[44px] w-full rounded border border-border bg-surface px-2.5 text-xs text-ink"
+              >
+                {(sepState?.config.supported_min_speckle_px ?? [0, 2, 4, 8]).map((pxOpt) => (
+                  <option key={pxOpt} value={String(pxOpt)}>
+                    {pxOpt === 0
+                      ? "0 px (Off — Preserve every 1 px dot)"
+                      : pxOpt === 2
+                        ? "2 px (Light — Recommended, cleans 1–2 px noise)"
+                        : pxOpt === 4
+                          ? "4 px (Standard — Cleans gradient speckles)"
+                          : `${pxOpt} px (Aggressive — Smooths halftone/print grain)`}
+                  </option>
+                ))}
+              </select>
+              <p id={speckleCleanupDescId} className="text-[11px] text-muted">
+                Absorbs low-contrast 1–2 px confetti into neighbors while preserving thin veins & contrast details.
+              </p>
             </div>
           </div>
 
@@ -489,7 +614,18 @@ export function SeparationPanel({
               {activeRunBusy && (
                 <>
                   <div className="flex items-center justify-between text-xs text-muted">
-                    <span>Stage: {latestRun.progress_stage ?? "queued"}</span>
+                    <span className="inline-flex items-center gap-2 text-ink">
+                      <StatusMark
+                        status={latestRun.status === "queued" ? "pending" : "running"}
+                        progress={
+                          latestRun.status === "running" && latestRun.progress_percent !== null
+                            ? latestRun.progress_percent / 100
+                            : undefined
+                        }
+                        size={16}
+                      />
+                      <span>Stage: {latestRun.progress_stage ?? "queued"}</span>
+                    </span>
                     <span className="font-mono">{latestRun.progress_percent ?? 0}%</span>
                   </div>
                   <progress

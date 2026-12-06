@@ -485,10 +485,10 @@ export function ArtworkPanel({
                   "flex flex-col items-center justify-center gap-3 rounded-lg border-2 border-dashed p-6 text-center transition-colors",
                   dragActive
                     ? "border-accent bg-accent-soft"
-                    : "border-border bg-subtle hover:border-border-strong"
+                    : "border-border bg-subtle/40 hover:border-accent-text hover:bg-subtle/70"
                 )}
               >
-                <span className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-border bg-surface text-accent">
+                <span className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-border bg-surface text-accent-text">
                   <UploadIcon className="h-5 w-5" />
                 </span>
                 <div>
@@ -594,7 +594,7 @@ export function ArtworkPanel({
 
                 {sourceAsset.preview_status !== "ready" &&
                   sourceAsset.preview_status !== "failed" && (
-                    <div className="text-center text-xs text-muted">
+                    <div className="rounded bg-white/90 px-3 py-1.5 text-center text-xs font-medium text-slate-700 shadow-sm">
                       Preview thumbnail not yet generated.
                     </div>
                   )}
@@ -714,7 +714,7 @@ export function ArtworkPanel({
                   <a
                     href={getAssetDownloadUrl(organizationId, job.id, sourceAsset.id)}
                     download={sourceAsset.original_filename}
-                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-subtle"
+                    className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-subtle"
                   >
                     <DownloadIcon className="h-3.5 w-3.5" />
                     <span>Download original</span>
@@ -776,7 +776,7 @@ export function ArtworkPanel({
                     <a
                       href={getAssetDownloadUrl(organizationId, job.id, prevAsset.id)}
                       download={prevAsset.original_filename}
-                      className="font-medium text-accent underline-offset-4 hover:underline"
+                      className="font-medium text-accent-text underline-offset-4 hover:underline"
                     >
                       Download
                     </a>

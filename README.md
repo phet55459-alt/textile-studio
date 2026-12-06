@@ -206,3 +206,10 @@ Push-Location apps/web; npm run format; Pop-Location
   - If activating `.venv\Scripts\Activate.ps1` is blocked, invoke tools directly via `.venv\Scripts\python.exe`, `.venv\Scripts\pytest.exe`, etc. (as shown above).
 - **OneDrive sync locks / slow `node_modules`:**
   - Exclude `.venv/`, `apps/web/node_modules/`, and `apps/web/.next/` from OneDrive syncing or pause sync during large installs if file-lock errors occur.
+
+---
+
+## 6. QA & Production Deployment Documentation
+
+- **Release QA Report:** See [`docs/QA_REPORT.md`](docs/QA_REPORT.md) for benchmark results, memory sizing (`>= 2 GB RAM` per concurrent worker slot), accessibility/responsive audit, and open verification items.
+- **Deployment & Operations Runbook:** See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for externalized env contracts, fail-fast startup checks (`python -m app.core.deployment --check`), readiness probes (`GET /api/v1/health/ready`), Alembic migration & RLS checks, backup/restore parity drills (`python apps/api/scripts/verify_backup_restore.py --local-drill`), temporary storage cleanup (`python -m app.services.storage.cleanup`), rollback steps, and optional vendor-neutral templates in [`infrastructure/docker/`](infrastructure/docker/).

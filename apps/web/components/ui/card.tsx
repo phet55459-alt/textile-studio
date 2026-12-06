@@ -51,7 +51,7 @@ export function CardHeader({
     >
       <div className="min-w-0 flex-1">
         {eyebrow && (
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-accent">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-accent-text">
             {eyebrow}
           </p>
         )}

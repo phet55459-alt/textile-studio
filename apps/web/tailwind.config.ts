@@ -20,7 +20,9 @@ const config: Config = {
         muted: "var(--ts-text-muted)",
         accent: {
           DEFAULT: "var(--ts-accent)",
+          solid: "var(--ts-accent-solid)",
           hover: "var(--ts-accent-hover)",
+          text: "var(--ts-accent-text)",
           soft: "var(--ts-accent-soft)",
           border: "var(--ts-accent-border)",
         },

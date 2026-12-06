@@ -1,5 +1,7 @@
 """Deterministic structural & perceptual quality validation for Reduced Composites & plate masks."""
 
+import math
+import warnings
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -62,6 +64,15 @@ class CompositeValidationReport:
     coverage_within_tolerance_percent: float
     recommended_target_colours: int | None
     issues: tuple[QualityIssue, ...] = ()
+    mae_rgb: float = 0.0
+    mse_rgb: float = 0.0
+    psnr_db: float = 0.0
+    ssim: float = 0.0
+    boundary_f1: float = 0.0
+    boundary_mean_delta_e00: float = 0.0
+    overlapping_pixels: int = 0
+    pixel_accuracy_de5_pct: float = 0.0
+    mask_representation: str = "binary"
 
 
 def estimate_recommended_target_count(
@@ -238,11 +249,173 @@ def evaluate_palette_quality_summary(
     )
 
 
+def compute_reconstruction_fidelity(
+    *,
+    source_rgb: NDArray[np.uint8],
+    reconstructed_rgba: NDArray[np.uint8],
+    visible_mask: NDArray[np.bool_],
+    plate_masks_u8: list[NDArray[np.uint8]] | None = None,
+) -> dict[str, float | int]:
+    """
+    Compute full-canvas quantitative reconstruction fidelity metrics against source artwork.
+
+    Returns MAE, MSE, PSNR, Gaussian SSIM, boundary F1, boundary mean CIEDE2000,
+    percentage of pixels within <= 5.0 CIEDE2000, and multi-layer overlapping pixel count.
+    """
+    import cv2
+
+    h, w = visible_mask.shape
+    vis_count = int(np.count_nonzero(visible_mask))
+    if vis_count == 0:
+        return {
+            "mae_rgb": 0.0,
+            "mse_rgb": 0.0,
+            "psnr_db": 99.0,
+            "ssim": 1.0,
+            "boundary_f1": 1.0,
+            "boundary_mean_delta_e00": 0.0,
+            "pixel_accuracy_de5_pct": 100.0,
+            "overlapping_pixels": 0,
+        }
+
+    src_f = source_rgb.astype(np.float32)
+    rec_rgb = reconstructed_rgba[:, :, :3]
+    rec_f = np.where(visible_mask[:, :, None], rec_rgb.astype(np.float32), src_f)
+
+    diff_abs = np.abs(src_f[visible_mask] - rec_f[visible_mask])
+    mae_rgb = float(np.mean(diff_abs))
+    mse_rgb = float(np.mean(diff_abs * diff_abs))
+    psnr_db = (
+        99.0
+        if mse_rgb <= 1e-8
+        else float(20.0 * math.log10(255.0) - 10.0 * math.log10(mse_rgb))
+    )
+
+    # Separable Gaussian SSIM over RGB channels (safe for small grids < 7x7 too)
+    if h < 3 or w < 3:
+        ssim_val = 1.0 if mae_rgb <= 1e-5 else max(0.0, 1.0 - (mae_rgb / 255.0))
+    else:
+        win = min(7, h if h % 2 == 1 else h - 1, w if w % 2 == 1 else w - 1)
+        win = max(3, win)
+        sigma = 1.5 if win >= 7 else 0.9
+        c1 = (0.01 * 255.0) ** 2
+        c2 = (0.03 * 255.0) ** 2
+        ch_scores: list[float] = []
+        for c in range(3):
+            x = src_f[:, :, c]
+            y = rec_f[:, :, c]
+            mu_x = cv2.GaussianBlur(x, (win, win), sigma)
+            mu_y = cv2.GaussianBlur(y, (win, win), sigma)
+            mu_x2 = mu_x * mu_x
+            mu_y2 = mu_y * mu_y
+            mu_xy = mu_x * mu_y
+            sig_x2 = np.maximum(0.0, cv2.GaussianBlur(x * x, (win, win), sigma) - mu_x2)
+            sig_y2 = np.maximum(0.0, cv2.GaussianBlur(y * y, (win, win), sigma) - mu_y2)
+            sig_xy = cv2.GaussianBlur(x * y, (win, win), sigma) - mu_xy
+            ssim_map = ((2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)) / (
+                (mu_x2 + mu_y2 + c1) * (sig_x2 + sig_y2 + c2)
+            )
+            ch_scores.append(float(np.mean(ssim_map[visible_mask])))
+        ssim_val = float(np.mean(ch_scores))
+
+    # Boundary detection & edge localization
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    src_g = cv2.cvtColor(source_rgb, cv2.COLOR_RGB2GRAY)
+    rec_masked = np.where(visible_mask[:, :, None], rec_rgb, source_rgb)
+    rec_g = cv2.cvtColor(rec_masked, cv2.COLOR_RGB2GRAY)
+    src_edge = (cv2.dilate(src_g, k3) - cv2.erode(src_g, k3) >= 18) & visible_mask
+    rec_edge = (cv2.dilate(rec_g, k3) - cv2.erode(rec_g, k3) >= 18) & visible_mask
+    src_e_cnt = int(np.count_nonzero(src_edge))
+    rec_e_cnt = int(np.count_nonzero(rec_edge))
+    if src_e_cnt == 0 and rec_e_cnt == 0:
+        boundary_f1 = 1.0
+    elif src_e_cnt == 0 or rec_e_cnt == 0:
+        boundary_f1 = 0.0
+    else:
+        tp_p = int(np.count_nonzero(rec_edge & (cv2.dilate(src_edge.astype(np.uint8), k3) > 0)))
+        tp_r = int(np.count_nonzero(src_edge & (cv2.dilate(rec_edge.astype(np.uint8), k3) > 0)))
+        prec = tp_p / rec_e_cnt
+        rec_r = tp_r / src_e_cnt
+        boundary_f1 = (2.0 * prec * rec_r / (prec + rec_r)) if (prec + rec_r) > 0 else 0.0
+
+    # Fast exact CIEDE2000 over unique (src_rgb, rec_rgb) pixel pairs!
+    vis_src_u8 = source_rgb[visible_mask]
+    vis_rec_u8 = rec_rgb[visible_mask]
+    # Pack 6 bytes into uint64 for ultra-fast deduplication across identical pixels!
+    pair_key = (
+        (vis_src_u8[:, 0].astype(np.uint64) << 40)
+        | (vis_src_u8[:, 1].astype(np.uint64) << 32)
+        | (vis_src_u8[:, 2].astype(np.uint64) << 24)
+        | (vis_rec_u8[:, 0].astype(np.uint64) << 16)
+        | (vis_rec_u8[:, 1].astype(np.uint64) << 8)
+        | vis_rec_u8[:, 2].astype(np.uint64)
+    )
+    uniq_k, inv_k, cnt_k = np.unique(pair_key, return_inverse=True, return_counts=True)
+    u_src = np.stack(
+        [
+            ((uniq_k >> 40) & 0xFF).astype(np.uint8),
+            ((uniq_k >> 32) & 0xFF).astype(np.uint8),
+            ((uniq_k >> 24) & 0xFF).astype(np.uint8),
+        ],
+        axis=1,
+    )
+    u_rec = np.stack(
+        [
+            ((uniq_k >> 16) & 0xFF).astype(np.uint8),
+            ((uniq_k >> 8) & 0xFF).astype(np.uint8),
+            (uniq_k & 0xFF).astype(np.uint8),
+        ],
+        axis=1,
+    )
+    u_src_lab = srgb_to_lab(u_src)
+    u_rec_lab = srgb_to_lab(u_rec)
+    de_uniq = np.zeros(len(uniq_k), dtype=np.float64)
+    same_u = np.all(u_src == u_rec, axis=1)
+    diff_idx = np.flatnonzero(~same_u)
+    if diff_idx.size > 0:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            import colour
+
+            for s in range(0, len(diff_idx), 32768):
+                e = min(len(diff_idx), s + 32768)
+                sub = diff_idx[s:e]
+                de_uniq[sub] = np.asarray(
+                    colour.delta_E(u_src_lab[sub], u_rec_lab[sub], method="CIE 2000"),
+                    dtype=np.float64,
+                )
+
+    acc_de5 = (float(np.sum(cnt_k[de_uniq <= 5.0])) / float(vis_count)) * 100.0
+    if src_e_cnt > 0:
+        edge_vis_mask = src_edge[visible_mask]
+        bnd_de = float(np.mean(de_uniq[inv_k[edge_vis_mask]]))
+    else:
+        bnd_de = 0.0
+
+    overlapping = 0
+    if plate_masks_u8:
+        active_cnt = np.zeros((h, w), dtype=np.int32)
+        for pm in plate_masks_u8:
+            active_cnt += (pm > 0).astype(np.int32)
+        overlapping = int(np.count_nonzero((active_cnt > 1) & visible_mask))
+
+    return {
+        "mae_rgb": round(mae_rgb, 3),
+        "mse_rgb": round(mse_rgb, 3),
+        "psnr_db": round(psnr_db, 2),
+        "ssim": round(ssim_val, 4),
+        "boundary_f1": round(boundary_f1, 4),
+        "boundary_mean_delta_e00": round(bnd_de, 2),
+        "pixel_accuracy_de5_pct": round(acc_de5, 2),
+        "overlapping_pixels": overlapping,
+    }
+
+
 def validate_composite_and_plates(
     *,
     comp_rgba: NDArray[np.uint8],
     visible_mask: NDArray[np.bool_],
-    label_map: NDArray[np.int32],
+    label_map: NDArray[np.integer],
     plate_rgbs: list[tuple[int, int, int]],
     plate_selected: list[bool],
     plate_speckle_counts: list[int] | None = None,
@@ -254,6 +427,9 @@ def validate_composite_and_plates(
     recommended_target_colours: int | None = None,
     expected_plate_count: int | None = None,
     allow_unassigned: bool = False,
+    source_rgb: NDArray[np.uint8] | None = None,
+    plate_masks_u8: list[NDArray[np.uint8]] | None = None,
+    mask_representation: str = "binary",
 ) -> CompositeValidationReport:
     """
     Deterministically audit structural plate-to-composite consistency and perceptual accuracy.
@@ -266,13 +442,36 @@ def validate_composite_and_plates(
     all_selected = len(selected_indices) == len(plate_selected)
 
     active_union = np.zeros((h, w), dtype=np.bool_)
-    expected_rgb = np.zeros((h, w, 3), dtype=np.uint8)
-    for idx in selected_indices:
-        m = label_map == idx
-        if np.any(m):
-            active_union |= m
-            r, g, b = plate_rgbs[idx]
-            expected_rgb[m] = [r, g, b]
+    rgb_mismatch = np.zeros((h, w), dtype=np.bool_)
+    comp_r = comp_rgba[:, :, 0]
+    comp_g = comp_rgba[:, :, 1]
+    comp_b = comp_rgba[:, :, 2]
+    is_grayscale_mode = mask_representation == "grayscale" and plate_masks_u8 is not None
+    if is_grayscale_mode and plate_masks_u8 is not None:
+        comp_f = np.zeros((h, w, 3), dtype=np.float32)
+        for idx in reversed(selected_indices):
+            pm = plate_masks_u8[idx]
+            has_px = pm > 0
+            if np.any(has_px):
+                active_union |= has_px
+                af = (pm.astype(np.float32) / 255.0)[:, :, None]
+                r, g, b = plate_rgbs[idx]
+                lrgb = np.array([r, g, b], dtype=np.float32)[None, None, :]
+                comp_f = lrgb * af + comp_f * (1.0 - af)
+        exp_rgb = np.clip(np.rint(comp_f), 0, 255).astype(np.uint8)
+        rgb_mismatch = active_union & (
+            (np.abs(comp_r.astype(np.int16) - exp_rgb[:, :, 0].astype(np.int16)) > 2)
+            | (np.abs(comp_g.astype(np.int16) - exp_rgb[:, :, 1].astype(np.int16)) > 2)
+            | (np.abs(comp_b.astype(np.int16) - exp_rgb[:, :, 2].astype(np.int16)) > 2)
+        )
+    else:
+        for idx in selected_indices:
+            m = label_map == idx
+            if np.any(m):
+                active_union |= m
+                r, g, b = plate_rgbs[idx]
+                rgb_mismatch |= m & ((comp_r != r) | (comp_g != g) | (comp_b != b))
+            del m
 
     covered_opaque_pixels = int(np.count_nonzero(visible_mask & active_union))
     if allow_unassigned or not all_selected:
@@ -281,7 +480,11 @@ def validate_composite_and_plates(
             np.count_nonzero(active_union & (comp_rgba[:, :, 3] == 0))
         )
     else:
-        missing_opaque_pixels = int(np.count_nonzero(visible_mask & (label_map < 0)))
+        missing_opaque_pixels = (
+            int(np.count_nonzero(visible_mask & ~active_union))
+            if is_grayscale_mode
+            else int(np.count_nonzero(visible_mask & (label_map < 0)))
+        )
         unexpected_transparent_holes = int(
             np.count_nonzero(visible_mask & (comp_rgba[:, :, 3] == 0))
         )
@@ -294,27 +497,28 @@ def validate_composite_and_plates(
         )
     )
 
-    rgb_mismatch = active_union & np.any(comp_rgba[:, :, :3] != expected_rgb, axis=2)
     plate_composite_desync_pixels = int(
-        np.count_nonzero((comp_opaque != active_union) | rgb_mismatch)
+        np.count_nonzero((comp_opaque != active_union) | (active_union & rgb_mismatch))
     )
+    del active_union, rgb_mismatch
 
     allowed_packed = {
         ((int(plate_rgbs[idx][0]) << 16) | (int(plate_rgbs[idx][1]) << 8) | int(plate_rgbs[idx][2]))
         for idx in selected_indices
     }
     unexpected_composite_colors = 0
-    if np.any(comp_opaque):
-        vis_rgb = comp_rgba[comp_opaque][:, :3]
-        vis_packed = (
-            (vis_rgb[:, 0].astype(np.uint32) << 16)
-            | (vis_rgb[:, 1].astype(np.uint32) << 8)
-            | vis_rgb[:, 2].astype(np.uint32)
-        )
+    if np.any(comp_opaque) and not is_grayscale_mode:
+        vis_packed = comp_r[comp_opaque].astype(np.uint32)
+        vis_packed <<= 8
+        vis_packed |= comp_g[comp_opaque]
+        vis_packed <<= 8
+        vis_packed |= comp_b[comp_opaque]
         uniq_vis = np.unique(vis_packed)
         disallowed = [int(v) for v in uniq_vis.tolist() if int(v) not in allowed_packed]
         if disallowed:
             unexpected_composite_colors = int(np.count_nonzero(np.isin(vis_packed, disallowed)))
+        del vis_packed
+    del comp_opaque
 
     total_speckles = int(sum(plate_speckle_counts)) if plate_speckle_counts else 0
     # Relative threshold normalized by canvas area & plate count
@@ -429,6 +633,15 @@ def validate_composite_and_plates(
     has_warning = any(item.severity == "warning" for item in issues)
     status: QualityStatus = "failed" if has_error else ("warning" if has_warning else "passed")
 
+    fidelity: dict[str, float | int] = {}
+    if source_rgb is not None:
+        fidelity = compute_reconstruction_fidelity(
+            source_rgb=source_rgb,
+            reconstructed_rgba=comp_rgba,
+            visible_mask=visible_mask,
+            plate_masks_u8=plate_masks_u8,
+        )
+
     return CompositeValidationReport(
         is_valid=not has_error,
         quality_status=status,
@@ -450,6 +663,15 @@ def validate_composite_and_plates(
         coverage_within_tolerance_percent=round(float(coverage_within_tolerance_percent), 2),
         recommended_target_colours=recommended_target_colours,
         issues=tuple(issues),
+        mae_rgb=float(fidelity.get("mae_rgb", 0.0)),
+        mse_rgb=float(fidelity.get("mse_rgb", 0.0)),
+        psnr_db=float(fidelity.get("psnr_db", 0.0)),
+        ssim=float(fidelity.get("ssim", 0.0)),
+        boundary_f1=float(fidelity.get("boundary_f1", 0.0)),
+        boundary_mean_delta_e00=float(fidelity.get("boundary_mean_delta_e00", 0.0)),
+        overlapping_pixels=int(fidelity.get("overlapping_pixels", 0)),
+        pixel_accuracy_de5_pct=float(fidelity.get("pixel_accuracy_de5_pct", 0.0)),
+        mask_representation=str(mask_representation),
     )
 
 
@@ -479,6 +701,15 @@ def validation_report_to_dict(report: CompositeValidationReport) -> dict[str, An
         "max_delta_e": report.max_delta_e,
         "coverage_within_tolerance_percent": report.coverage_within_tolerance_percent,
         "recommended_target_colours": report.recommended_target_colours,
+        "mae_rgb": report.mae_rgb,
+        "mse_rgb": report.mse_rgb,
+        "psnr_db": report.psnr_db,
+        "ssim": report.ssim,
+        "boundary_f1": report.boundary_f1,
+        "boundary_mean_delta_e00": report.boundary_mean_delta_e00,
+        "overlapping_pixels": report.overlapping_pixels,
+        "pixel_accuracy_de5_pct": report.pixel_accuracy_de5_pct,
+        "mask_representation": report.mask_representation,
         "issues": [
             {
                 "code": issue.code,

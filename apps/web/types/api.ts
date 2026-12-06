@@ -101,6 +101,8 @@ export interface OrganizationDetail {
   settings_json: {
     allow_self_approval?: boolean;
     ai_training_opt_in?: boolean;
+    default_timezone?: string;
+    workspace_notes?: string | null;
   };
   created_at: string;
   updated_at: string;
@@ -155,6 +157,8 @@ export interface AuditEventItem {
   id: string;
   organization_id: string;
   actor_user_id: string | null;
+  actor_name?: string | null;
+  actor_email?: string | null;
   actor_type: string;
   action: string;
   entity_type: string;
@@ -163,6 +167,16 @@ export interface AuditEventItem {
   request_id: string | null;
   metadata_json: Record<string, unknown>;
   created_at: string;
+}
+
+export interface PaginatedAuditEvents {
+  items: AuditEventItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  available_actions: string[];
+  available_entity_types: string[];
 }
 
 export type ProjectStatus = "active" | "archived";
@@ -554,13 +568,17 @@ export interface JobAnalysisState {
 }
 
 export type SeparationMatchingRule = "exact_rgb" | "nearest_cielab";
+export type MaskRepresentation = "binary" | "grayscale";
 
 export interface SeparationConfig {
   matching_rules: SeparationMatchingRule[];
   default_alpha_threshold: number;
   max_image_pixels: number;
   max_image_dimension_px: number;
-  supported_mask_representation: "binary" | "grayscale";
+  supported_mask_representation: MaskRepresentation;
+  supported_mask_representations?: MaskRepresentation[];
+  supported_min_speckle_px?: number[];
+  default_min_speckle_px?: number;
   limits_provisional: boolean;
   max_brush_size_px?: number;
   max_morph_radius_px?: number;
@@ -651,6 +669,7 @@ export interface JobSeparationState {
   job_id: string;
   source_asset: ArtworkAssetItem | null;
   confirmed_palette_id: string | null;
+  confirmed_palette_analysis_mode?: AnalysisMode | null;
   latest_run: ProcessingRunItem | null;
   recent_runs: ProcessingRunItem[];
   active_separation_set: SeparationSetDetail | null;
@@ -739,4 +758,213 @@ export interface PlateEditApplyPayload {
     | "update_swatch"
     | "morphology";
   parameters: Record<string, unknown>;
+}
+
+export type PreflightStatus = "pass" | "warning" | "error";
+
+export interface PreflightCheckItem {
+  check_id: string;
+  status: PreflightStatus;
+  message: string;
+  plate_id: string | null;
+  affected_asset: string | null;
+  recommended_action: string | null;
+  blocks_export: boolean;
+}
+
+export interface PreflightReportItem {
+  id: string;
+  organization_id: string;
+  job_id: string;
+  revision_id: string;
+  revision_number: number | null;
+  processing_run_id: string | null;
+  overall_status: PreflightStatus;
+  error_count: number;
+  warning_count: number;
+  has_blocking_errors: boolean;
+  checks_json: Record<string, unknown>;
+  checks: PreflightCheckItem[];
+  disclaimer: string;
+  report_asset_id: string | null;
+  created_by_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ExportFormat =
+  | "png_plates"
+  | "tiff_plates"
+  | "psd_layered"
+  | "psd_multichannel"
+  | "zip_bundle"
+  | "json_manifest"
+  | "csv_manifest"
+  | "composite_preview";
+
+export interface ExportFormatCapabilityItem {
+  format_key: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+  disabled_reason: string | null;
+}
+
+export interface ExportRecordItem {
+  id: string;
+  organization_id: string;
+  job_id: string;
+  revision_id: string;
+  revision_number: number | null;
+  preflight_report_id: string | null;
+  processing_run_id: string | null;
+  export_format: ExportFormat;
+  status: ProcessingStatus;
+  package_asset_id: string | null;
+  manifest_asset_id: string | null;
+  algorithm_version: string | null;
+  settings_json: Record<string, unknown>;
+  warning_acknowledged: boolean;
+  created_by_id: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  progress_percent: number | null;
+  progress_stage: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  retry_count: number;
+  primary_filename: string | null;
+  mime_type: string | null;
+  file_size_bytes: number | null;
+  checksum_sha256: string | null;
+  deliverable_files_count: number | null;
+  manifest_summary: Record<string, unknown> | null;
+  download_available: boolean;
+  retryable: boolean;
+}
+
+export interface ExportDownloadLinkItem {
+  export_id: string;
+  download_url: string;
+  filename: string;
+  mime_type: string;
+  file_size_bytes: number;
+  checksum_sha256: string;
+  expires_at: string;
+  expires_in_seconds: number;
+}
+
+export interface JobExportState {
+  job_id: string;
+  current_revision_id: string | null;
+  revisions: RevisionItem[];
+  active_separation_set_id: string | null;
+  has_unsaved_editor_changes: boolean;
+  is_working_draft: boolean;
+  latest_preflight: PreflightReportItem | null;
+  preflight_reports: PreflightReportItem[];
+  capabilities: ExportFormatCapabilityItem[];
+  exports: ExportRecordItem[];
+}
+
+export interface CreateExportPayload {
+  revision_id: string;
+  export_format: ExportFormat;
+  preflight_report_id?: string | null;
+  settings_json?: Record<string, unknown>;
+  warning_acknowledged?: boolean;
+  include_png_plates?: boolean;
+  include_composite?: boolean;
+  include_psd_layered?: boolean;
+  psd_include_background?: boolean;
+  include_psd_multichannel?: boolean;
+  psd_spot_solidity?: number;
+  psd_spot_channel_mode?: "multichannel" | "rgb_plus_spot";
+  include_json_manifest?: boolean;
+  include_csv_manifest?: boolean;
+  include_zip_bundle?: boolean;
+  idempotency_key?: string | null;
+}
+
+export type RevisionStatus = "draft" | "in_review" | "approved" | "rejected" | "archived";
+
+export interface RevisionPaletteSummary {
+  id: string;
+  name: string;
+  analysis_mode: string;
+  is_confirmed: boolean;
+  colour_count: number;
+  algorithm_version: string;
+}
+
+export interface RevisionHistoryItem {
+  id: string;
+  organization_id: string;
+  job_id: string;
+  revision_number: number;
+  parent_revision_id: string | null;
+  source_asset_id: string | null;
+  source_filename: string | null;
+  source_checksum_sha256: string | null;
+  palette_id: string | null;
+  separation_set_id: string | null;
+  status: RevisionStatus;
+  algorithm_name: string | null;
+  algorithm_version: string | null;
+  settings_json: Record<string, unknown>;
+  change_type: string;
+  change_summary: string;
+  notes: string | null;
+  is_locked: boolean;
+  is_current: boolean;
+  is_latest: boolean;
+  is_working_draft: boolean;
+  has_unsaved_edits: boolean;
+  can_restore: boolean;
+  created_by: UserSummary | null;
+  approved_by: UserSummary | null;
+  approved_at: string | null;
+  plate_count: number;
+  edit_operation_count: number;
+  preflight_count: number;
+  latest_preflight_status: PreflightStatus | null;
+  export_count: number;
+  latest_export_format: ExportFormat | null;
+  latest_export_status: ProcessingStatus | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RevisionDetailResponse {
+  revision: RevisionHistoryItem;
+  source_asset: ArtworkAssetItem | null;
+  palette: RevisionPaletteSummary | null;
+  separation_set_id: string | null;
+  canvas_width: number | null;
+  canvas_height: number | null;
+  plates: SeparationPlateItem[];
+  edit_operations: EditOperationItem[];
+  preflight_reports: PreflightReportItem[];
+  exports: ExportRecordItem[];
+  activity_events: ActivityEventItem[];
+}
+
+export interface JobRevisionsState {
+  job_id: string;
+  current_revision_id: string | null;
+  latest_revision_id: string | null;
+  has_working_draft: boolean;
+  revisions: RevisionHistoryItem[];
+}
+
+export interface RevisionRestorePayload {
+  notes?: string | null;
+}
+
+export interface RevisionRestoreResponse {
+  restored_revision: RevisionHistoryItem;
+  source_revision_id: string;
+  source_revision_number: number;
+  revisions_state: JobRevisionsState;
 }

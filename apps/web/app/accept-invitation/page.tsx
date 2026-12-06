@@ -4,9 +4,10 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
 
 import { ErrorState, SkeletonCard } from "@/components/feedback/states";
+import { DotGrid, ShinyText, SpotlightCard } from "@/components/react-bits";
 import { Badge } from "@/components/ui/badge";
 import { Button, ButtonLink } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { CardContent, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/toast";
 import { useAuth } from "@/features/auth/auth-context";
@@ -79,12 +80,21 @@ function AcceptInvitationContent() {
   const returnPath = `/accept-invitation${tokenInput ? `?token=${encodeURIComponent(tokenInput)}` : ""}`;
 
   return (
-    <Card className="mx-auto max-w-lg">
-      <CardHeader
-        headingLevel="h1"
-        title="Workspace Invitation"
-        description="Review and accept your organization invitation using the email address invited by your workspace administrator."
-      />
+    <div className="relative isolate flex min-h-[calc(100vh-9rem)] items-center justify-center py-6">
+      <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-lg">
+        <DotGrid dotSize={3} gap={24} baseColor="#273449" activeColor="#3979D8" opacity={0.5} />
+      </div>
+      <SpotlightCard spotlightColor="#3979D8" className="w-full max-w-lg shadow-overlay">
+        <CardHeader
+          headingLevel="h1"
+          eyebrow={
+            <ShinyText trigger="hover" className="text-[11px] font-semibold uppercase tracking-wider">
+              Team Access
+            </ShinyText>
+          }
+          title="Workspace Invitation"
+          description="Review and accept your organization invitation using the email address invited by your workspace administrator."
+        />
       <CardContent className="space-y-4">
         <form
           onSubmit={(e) => void handlePreviewSubmit(e)}
@@ -174,7 +184,8 @@ function AcceptInvitationContent() {
           </div>
         )}
       </CardContent>
-    </Card>
+      </SpotlightCard>
+    </div>
   );
 }
 

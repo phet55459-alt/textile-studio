@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+import time
 
 _SCRYPT_N = 2**14
 _SCRYPT_R = 8
@@ -66,3 +67,62 @@ def verify_password(password: str, stored_hash: str) -> bool:
         dklen=len(expected),
     )
     return hmac.compare_digest(derived, expected)
+
+
+def create_signed_download_token(
+    *,
+    secret: str,
+    organization_id: str,
+    export_id: str,
+    asset_id: str,
+    user_id: str,
+    ttl_seconds: int,
+) -> tuple[str, int]:
+    """Issue a short-lived HMAC-SHA256 download token bound to export, org, asset, and user."""
+    expires_at_ts = int(time.time()) + max(1, int(ttl_seconds))
+    payload = f"{organization_id}:{export_id}:{asset_id}:{user_id}:{expires_at_ts}"
+    payload_b64 = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+    sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{sig}", expires_at_ts
+
+
+def verify_signed_download_token(
+    token: str,
+    *,
+    secret: str,
+    expected_organization_id: str,
+    expected_export_id: str,
+    expected_asset_id: str,
+    now_ts: int | None = None,
+) -> str | None:
+    """
+    Verify an expiring export download token and return the authorized user_id if valid,
+    or None if malformed, tampered, scope-mismatched, or expired.
+    """
+    parts = token.split(".")
+    if len(parts) != 2:
+        return None
+    payload_b64, sig_hex = parts
+    expected_sig = hmac.new(
+        secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(sig_hex, expected_sig):
+        return None
+    padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        org_id, exp_id, asset_id, user_id, expires_str = decoded.split(":")
+        expires_at = int(expires_str)
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+    current_ts = int(time.time()) if now_ts is None else int(now_ts)
+    if expires_at < current_ts:
+        return None
+    if not (
+        hmac.compare_digest(org_id, expected_organization_id)
+        and hmac.compare_digest(exp_id, expected_export_id)
+        and hmac.compare_digest(asset_id, expected_asset_id)
+    ):
+        return None
+    return user_id

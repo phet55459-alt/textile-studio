@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.enums import AuditAction, AuditActorType, AuditOutcome
-from app.core.logging import request_id_ctx
+from app.core.logging import redact_text, request_id_ctx
 from app.models.audit import AuditEvent
 
 _FORBIDDEN_AUDIT_KEYS = (
@@ -17,10 +17,27 @@ _FORBIDDEN_AUDIT_KEYS = (
     "cookie",
     "signed_url",
     "database_url",
+    "storage_key",
+    "local_storage_path",
+    "api_key",
+    "access_key",
+    "secret_key",
+    "private_key",
+    "dsn",
     "artwork_bytes",
     "file_content",
     "pixel_data",
 )
+
+
+def _sanitize_audit_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return _sanitize_audit_metadata(value)
+    if isinstance(value, list):
+        return [_sanitize_audit_value(item) for item in value]
+    return value
 
 
 def _sanitize_audit_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
@@ -31,10 +48,8 @@ def _sanitize_audit_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
         lowered = key.lower()
         if any(marker in lowered for marker in _FORBIDDEN_AUDIT_KEYS):
             cleaned[key] = "[REDACTED]"
-        elif isinstance(value, dict):
-            cleaned[key] = _sanitize_audit_metadata(value)
         else:
-            cleaned[key] = value
+            cleaned[key] = _sanitize_audit_value(value)
     return cleaned
 
 

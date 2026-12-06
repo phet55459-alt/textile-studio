@@ -76,9 +76,9 @@ function triggerBlobDownload(blob: Blob, filename: string) {
 function backdropClass(backdrop: GarmentBackdrop): string {
   switch (backdrop) {
     case "ivory":
-      return "bg-[#FAF9F5]";
+      return "bg-[#FAF9F5] text-slate-900";
     case "navy":
-      return "bg-[#18366F]";
+      return "bg-[#18366F] text-white";
     default:
       return "ts-checkerboard";
   }
@@ -801,8 +801,8 @@ export function PlateInspector({
                     className={cn(
                       "min-h-[44px] rounded border px-2.5 text-xs font-medium transition-colors",
                       zoomLevel === level
-                        ? "border-accent bg-accent text-white"
-                        : "border-border bg-surface text-ink hover:bg-bg-subtle"
+                        ? "border-accent bg-accent-solid text-white"
+                        : "border-border bg-surface text-ink hover:bg-subtle"
                     )}
                   >
                     {level === 1 ? "Fit" : `${level * 100}%`}
@@ -1010,7 +1010,7 @@ export function PlateInspector({
                 </div>
 
                 <div
-                  className="flex min-h-[220px] items-center justify-center overflow-hidden rounded bg-[#f4f2ec] p-2"
+                  className="ts-canvas-surface flex min-h-[220px] items-center justify-center overflow-hidden rounded border border-border-subtle p-2"
                   style={{ touchAction: zoomLevel > 1 ? "none" : "auto" }}
                 >
                   {origUrl ? (
@@ -1194,7 +1194,7 @@ export function PlateInspector({
                       )}
                     </div>
                   ) : (
-                    <span className="text-xs text-muted">
+                    <span className="rounded bg-surface/90 px-2.5 py-1 text-xs font-medium text-ink shadow-sm">
                       {loadingComposite
                         ? "Building reduced preview…"
                         : "Composite preview loading…"}
@@ -1282,7 +1282,9 @@ export function PlateInspector({
                         className="max-h-full max-w-full object-contain"
                       />
                     ) : (
-                      <span className="text-[11px] text-muted">Rendering plate…</span>
+                      <span className="rounded bg-surface/90 px-2 py-0.5 text-[11px] font-medium text-ink shadow-sm">
+                        Rendering plate…
+                      </span>
                     )}
                   </div>
 
@@ -1381,7 +1383,7 @@ export function PlateInspector({
                   type="checkbox"
                   checked={halftoneEnabled}
                   onChange={(e) => setHalftoneEnabled(e.target.checked)}
-                  className="h-4 w-4 accent-[#18366F]"
+                  className="ts-checkbox h-4 w-4"
                 />
                 <span>Halftone Screen (LPI)</span>
               </label>
@@ -1409,7 +1411,7 @@ export function PlateInspector({
             )}
           </div>
 
-          <div className="flex min-h-[240px] items-center justify-center rounded border border-border-subtle bg-white p-3">
+          <div className="ts-canvas-surface flex min-h-[240px] items-center justify-center rounded border border-border-subtle p-3">
             {filmUrl ? (
               /* eslint-disable-next-line @next/next/no-img-element */
               <img
@@ -1422,7 +1424,7 @@ export function PlateInspector({
                 className="block max-h-[380px] max-w-full w-auto object-contain shadow-sm"
               />
             ) : (
-              <span className="text-xs text-muted">
+              <span className="text-xs font-medium text-slate-700">
                 {loadingFilm ? "Rendering B&W film positive…" : "Select a swatch plate above."}
               </span>
             )}

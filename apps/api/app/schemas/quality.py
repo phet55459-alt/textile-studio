@@ -2,9 +2,9 @@
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from app.core.enums import (
     ApprovalDecision,
@@ -13,6 +13,13 @@ from app.core.enums import (
     ProcessingStatus,
 )
 from app.schemas.common import EntityReadMixin, StrictInputSchema
+from app.schemas.processing import RevisionRead
+
+
+class PreflightRunRequest(StrictInputSchema):
+    """Optional configuration parameters for evaluating revision structural preflight."""
+
+    target_dpi: float | None = Field(default=None, ge=36.0, le=2400.0)
 
 
 class PreflightCheckItem(StrictInputSchema):
@@ -22,6 +29,7 @@ class PreflightCheckItem(StrictInputSchema):
     status: PreflightStatus
     message: str = Field(min_length=1, max_length=1000)
     plate_id: uuid.UUID | None = None
+    affected_asset: str | None = Field(default=None, max_length=128)
     recommended_action: str | None = Field(default=None, max_length=500)
     blocks_export: bool = False
 
@@ -32,14 +40,29 @@ class PreflightReportRead(EntityReadMixin):
     organization_id: uuid.UUID
     job_id: uuid.UUID
     revision_id: uuid.UUID
+    revision_number: int | None = None
     processing_run_id: uuid.UUID | None = None
     overall_status: PreflightStatus
     error_count: int
     warning_count: int
     has_blocking_errors: bool
     checks_json: dict[str, Any]
+    checks: list[PreflightCheckItem] = Field(default_factory=list)
+    disclaimer: str = (
+        "Generic structural preflight checks only; not physical press-quality certification."
+    )
     report_asset_id: uuid.UUID | None = None
     created_by_id: uuid.UUID | None = None
+
+
+class ExportFormatCapabilityRead(BaseModel):
+    """Advertised export deliverable option and whether customer spec enables it."""
+
+    format_key: str
+    label: str
+    description: str
+    enabled: bool
+    disabled_reason: str | None = None
 
 
 class ExportCreate(StrictInputSchema):
@@ -50,6 +73,17 @@ class ExportCreate(StrictInputSchema):
     preflight_report_id: uuid.UUID | None = None
     settings_json: dict[str, Any] = Field(default_factory=dict)
     warning_acknowledged: bool = False
+    include_png_plates: bool = True
+    include_composite: bool = True
+    include_psd_layered: bool = False
+    psd_include_background: bool = False
+    include_psd_multichannel: bool = False
+    psd_spot_solidity: int = Field(default=85, ge=1, le=100)
+    psd_spot_channel_mode: Literal["multichannel", "rgb_plus_spot"] = "multichannel"
+    include_json_manifest: bool = True
+    include_csv_manifest: bool = True
+    include_zip_bundle: bool = True
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ExportRead(EntityReadMixin):
@@ -58,6 +92,7 @@ class ExportRead(EntityReadMixin):
     organization_id: uuid.UUID
     job_id: uuid.UUID
     revision_id: uuid.UUID
+    revision_number: int | None = None
     preflight_report_id: uuid.UUID | None = None
     processing_run_id: uuid.UUID | None = None
     export_format: ExportFormat
@@ -69,6 +104,47 @@ class ExportRead(EntityReadMixin):
     warning_acknowledged: bool
     created_by_id: uuid.UUID | None = None
     completed_at: datetime | None = None
+    progress_percent: int | None = None
+    progress_stage: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    retry_count: int = 0
+    primary_filename: str | None = None
+    mime_type: str | None = None
+    file_size_bytes: int | None = None
+    checksum_sha256: str | None = None
+    deliverable_files_count: int | None = None
+    manifest_summary: dict[str, Any] | None = None
+    download_available: bool = False
+    retryable: bool = False
+
+
+class ExportDownloadLinkRead(BaseModel):
+    """Short-lived backend-authorized download link metadata (`SRS FR-EXP-008/009`)."""
+
+    export_id: uuid.UUID
+    download_url: str
+    filename: str
+    mime_type: str
+    file_size_bytes: int
+    checksum_sha256: str
+    expires_at: datetime
+    expires_in_seconds: int
+
+
+class JobExportStateRead(BaseModel):
+    """Complete job preflight & export workflow state for workspace UI."""
+
+    job_id: uuid.UUID
+    current_revision_id: uuid.UUID | None = None
+    revisions: list[RevisionRead] = Field(default_factory=list)
+    active_separation_set_id: uuid.UUID | None = None
+    has_unsaved_editor_changes: bool = False
+    is_working_draft: bool = False
+    latest_preflight: PreflightReportRead | None = None
+    preflight_reports: list[PreflightReportRead] = Field(default_factory=list)
+    capabilities: list[ExportFormatCapabilityRead] = Field(default_factory=list)
+    exports: list[ExportRead] = Field(default_factory=list)
 
 
 class ApprovalCreate(StrictInputSchema):

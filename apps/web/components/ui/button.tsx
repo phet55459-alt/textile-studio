@@ -8,17 +8,19 @@ export type ButtonSize = "sm" | "md" | "icon";
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    "bg-accent text-white border border-transparent hover:bg-accent-hover disabled:hover:bg-accent",
-  secondary: "bg-subtle text-ink border border-border hover:bg-slate-100 disabled:hover:bg-subtle",
-  outline: "bg-surface text-ink border border-border hover:bg-subtle disabled:hover:bg-surface",
+    "bg-accent-solid text-white border border-accent/40 shadow-sm hover:bg-accent-hover disabled:hover:bg-accent-solid",
+  secondary:
+    "bg-elevated text-ink border border-border hover:bg-border/60 disabled:hover:bg-elevated",
+  outline:
+    "bg-surface text-ink border border-border hover:bg-subtle hover:border-border-strong disabled:hover:bg-surface",
   ghost:
-    "bg-transparent text-ink-secondary border border-transparent hover:bg-slate-100 hover:text-ink",
+    "bg-transparent text-ink-secondary border border-transparent hover:bg-subtle hover:text-ink",
   danger:
     "bg-surface text-status-dangerText border border-status-dangerBorder hover:bg-status-dangerBg disabled:hover:bg-surface",
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
-  sm: "min-h-[38px] px-3 py-1.5 text-xs gap-1.5",
+  sm: "min-h-[44px] px-3 py-1.5 text-xs gap-1.5",
   md: "min-h-[44px] px-4 py-2 text-sm gap-2",
   icon: "min-h-[44px] min-w-[44px] p-2 text-sm",
 };

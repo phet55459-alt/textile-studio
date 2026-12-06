@@ -37,10 +37,20 @@ _SENSITIVE_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:/@\s]+):([^@\s]+)@"), r"\1***:***@"),
     # Redact Bearer authorization headers
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE), rf"\1{_REDACTED}"),
-    # Redact key=value or key: value fragments for known sensitive keys
+    # Redact sensitive query parameters cleanly before adjacent parameters
     (
         re.compile(
-            r"\b(password|secret|token|api_key|access_key|secret_key|database_url|signed_url)"
+            r"([?&](?:token|sig|signature|apikey|api_key|access_token|"
+            r"x-amz-signature|x-amz-security-token)=)[^&\s\"']+",
+            re.IGNORECASE,
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # Redact key=value or key: value fragments outside URL query strings
+    (
+        re.compile(
+            r"(?<![?&])\b(password|secret|token|signature|api_key|access_key|"
+            r"secret_key|database_url|signed_url)"
             r"\s*([=:])\s*([^\s,;]+)",
             re.IGNORECASE,
         ),
@@ -85,6 +95,8 @@ class RedactionFilter(logging.Filter):
         rendered_message = record.getMessage()
         record.msg = redact_text(rendered_message)
         record.args = ()
+        if isinstance(record.exc_text, str):
+            record.exc_text = redact_text(record.exc_text)
 
         for attr_name in list(record.__dict__.keys()):
             if attr_name in _STANDARD_LOG_ATTRS or attr_name == "request_id":

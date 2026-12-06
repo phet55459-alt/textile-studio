@@ -5,8 +5,9 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 
 import { ErrorState } from "@/components/feedback/states";
+import { DotGrid, ShinyText, SpotlightCard } from "@/components/react-bits";
 import { Button, ButtonLink } from "@/components/ui/button";
-import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
+import { CardContent, CardFooter, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/features/auth/auth-context";
 import { ApiClientError, getAuthConfig, register } from "@/services/api-client";
@@ -63,28 +64,42 @@ export default function RegisterPage() {
 
   if (selfRegEnabled === false) {
     return (
-      <Card className="mx-auto max-w-md">
-        <CardHeader
-          headingLevel="h1"
-          title="Registration Disabled"
-          description="Self-registration is currently disabled. Ask your organization Owner/Admin for an invitation link, or sign in with an existing account."
-        />
-        <CardContent>
-          <ButtonLink href="/login" variant="primary">
-            Go to sign in
-          </ButtonLink>
-        </CardContent>
-      </Card>
+      <div className="relative isolate flex min-h-[calc(100vh-9rem)] items-center justify-center py-6">
+        <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-lg">
+          <DotGrid dotSize={3} gap={24} baseColor="#273449" activeColor="#3979D8" opacity={0.5} />
+        </div>
+        <SpotlightCard spotlightColor="#3979D8" className="w-full max-w-md shadow-overlay">
+          <CardHeader
+            headingLevel="h1"
+            title="Registration Disabled"
+            description="Self-registration is currently disabled. Ask your organization Owner/Admin for an invitation link, or sign in with an existing account."
+          />
+          <CardContent>
+            <ButtonLink href="/login" variant="primary">
+              Go to sign in
+            </ButtonLink>
+          </CardContent>
+        </SpotlightCard>
+      </div>
     );
   }
 
   return (
-    <Card className="mx-auto max-w-md">
-      <CardHeader
-        headingLevel="h1"
-        title="Create your account"
-        description="Optionally create an initial organization workspace, or register solo to accept an invitation."
-      />
+    <div className="relative isolate flex min-h-[calc(100vh-9rem)] items-center justify-center py-6">
+      <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-lg">
+        <DotGrid dotSize={3} gap={24} baseColor="#273449" activeColor="#3979D8" opacity={0.5} />
+      </div>
+      <SpotlightCard spotlightColor="#3979D8" className="w-full max-w-md shadow-overlay">
+        <CardHeader
+          headingLevel="h1"
+          eyebrow={
+            <ShinyText trigger="hover" className="text-[11px] font-semibold uppercase tracking-wider">
+              Workspace Onboarding
+            </ShinyText>
+          }
+          title="Create your account"
+          description="Optionally create an initial organization workspace, or register solo to accept an invitation."
+        />
       <CardContent className="space-y-4">
         {confirmationMsg && (
           <div
@@ -158,12 +173,13 @@ export default function RegisterPage() {
         </form>
       </CardContent>
 
-      <CardFooter className="text-sm">
-        <span className="text-muted">Already have an account?</span>
-        <Link href="/login" className="font-medium text-accent hover:underline">
-          Sign in
-        </Link>
-      </CardFooter>
-    </Card>
+        <CardFooter className="bg-subtle/60 text-sm">
+          <span className="text-muted">Already have an account?</span>
+          <Link href="/login" className="font-medium text-accent-text hover:underline">
+            Sign in
+          </Link>
+        </CardFooter>
+      </SpotlightCard>
+    </div>
   );
 }

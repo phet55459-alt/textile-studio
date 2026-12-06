@@ -13,7 +13,11 @@ import numpy as np
 import pyvips  # type: ignore[import-untyped]
 from numpy.typing import NDArray
 
-from engines.separation.engine import SeparationEngineError, _decode_mask_png_array
+from engines.separation.engine import (
+    SeparationEngineError,
+    _decode_mask_png_array,
+    decode_plate_mask_alpha_png,
+)
 
 DEFAULT_MAX_BRUSH_SIZE_PX = 128
 DEFAULT_MAX_MORPH_RADIUS_PX = 5
@@ -58,17 +62,22 @@ class ConnectedRegionInfo:
     reason: str | None = None
 
 
-def _encode_binary_mask_png(mask: NDArray[np.bool_]) -> tuple[bytes, int, float, str]:
-    """Encode a boolean plate array to a crisp binary `'L'` (`0`/`255`) PNG cleanly."""
-    h, w = int(mask.shape[0]), int(mask.shape[1])
-    u8 = np.where(mask, np.uint8(255), np.uint8(0))
-    vimg = pyvips.Image.new_from_memory(u8.tobytes(), w, h, 1, "uchar")
+def _encode_alpha_mask_png(mask_u8: NDArray[np.uint8]) -> tuple[bytes, int, float, str]:
+    """Encode an `'L'` (`0..255`) uint8 alpha mask PNG cleanly while preserving soft edges."""
+    h, w = int(mask_u8.shape[0]), int(mask_u8.shape[1])
+    vimg = pyvips.Image.new_from_memory(mask_u8.tobytes(), w, h, 1, "uchar")
     png_bytes = bytes(vimg.write_to_buffer(".png", compression=6))
-    pixel_count = int(np.count_nonzero(mask))
+    pixel_count = int(np.count_nonzero(mask_u8 > 0))
     total = max(1, w * h)
     coverage = round((pixel_count / total) * 100.0, 4)
     checksum = hashlib.sha256(png_bytes).hexdigest()
     return png_bytes, pixel_count, coverage, checksum
+
+
+def _encode_binary_mask_png(mask: NDArray[np.bool_]) -> tuple[bytes, int, float, str]:
+    """Encode a boolean plate array to a crisp binary `'L'` (`0`/`255`) PNG cleanly."""
+    u8 = np.where(mask, np.uint8(255), np.uint8(0))
+    return _encode_alpha_mask_png(u8)
 
 
 def _validate_point_in_bounds(
@@ -164,7 +173,7 @@ def apply_brush_stroke_on_mask(
             message=f"Single stroke exceeds maximum {MAX_STROKE_POINTS} vertices.",
         )
 
-    orig_bool = _decode_mask_png_array(
+    orig_u8 = decode_plate_mask_alpha_png(
         mask_png_bytes,
         expected_width=canvas_width,
         expected_height=canvas_height,
@@ -186,7 +195,7 @@ def apply_brush_stroke_on_mask(
             message="Each stroke vertex must provide [x, y] coordinates.",
         )
 
-    canvas_u8 = np.where(orig_bool, np.uint8(255), np.uint8(0)).copy()
+    canvas_u8 = orig_u8.copy()
     draw_val = int(paint_value)
     if size_px == 1:
         for i, (x0, y0) in enumerate(validated_pts):
@@ -224,9 +233,8 @@ def apply_brush_stroke_on_mask(
                     lineType=cv2.LINE_8,
                 )
 
-    new_bool = canvas_u8 > 0
-    changed = int(np.count_nonzero(new_bool != orig_bool))
-    png_bytes, count, coverage, checksum = _encode_binary_mask_png(new_bool)
+    changed = int(np.count_nonzero(canvas_u8 != orig_u8))
+    png_bytes, count, coverage, checksum = _encode_alpha_mask_png(canvas_u8)
     return png_bytes, count, coverage, checksum, changed
 
 
@@ -250,11 +258,12 @@ def apply_flood_fill_on_mask(
     sx, sy = _validate_point_in_bounds(
         seed_x, seed_y, canvas_width=canvas_width, canvas_height=canvas_height
     )
-    orig_bool = _decode_mask_png_array(
+    orig_u8 = decode_plate_mask_alpha_png(
         mask_png_bytes,
         expected_width=canvas_width,
         expected_height=canvas_height,
     )
+    orig_bool = orig_u8 > 0
     seed_is_on = bool(orig_bool[sy, sx])
     if fill_mode == "add" and seed_is_on:
         raise SeparationEngineError(
@@ -273,13 +282,13 @@ def apply_flood_fill_on_mask(
     cv2.floodFill(u8, ff_mask, (sx, sy), newVal=128, loDiff=0, upDiff=0, flags=flags)
     filled_region = ff_mask[1:-1, 1:-1] > 0
 
-    new_bool = (
-        (orig_bool | filled_region)
+    out_u8 = (
+        np.where(filled_region, np.uint8(255), orig_u8)
         if fill_mode == "add"
-        else (orig_bool & ~filled_region)
+        else np.where(filled_region, np.uint8(0), orig_u8)
     )
-    changed = int(np.count_nonzero(new_bool != orig_bool))
-    png_bytes, count, coverage, checksum = _encode_binary_mask_png(new_bool)
+    changed = int(np.count_nonzero(out_u8 != orig_u8))
+    png_bytes, count, coverage, checksum = _encode_alpha_mask_png(out_u8)
     return png_bytes, count, coverage, checksum, changed
 
 
@@ -316,7 +325,7 @@ def inspect_connected_region_on_mask(
     seed_y: int,
     connectivity: int = 8,
 ) -> ConnectedRegionInfo:
-    """Identify the connected component containing `(seed_x, seed_y)` and render an aligned overlay."""
+    """Identify the connected region containing `(seed_x, seed_y)` and render an overlay."""
     conn = _parse_connectivity(connectivity)
     sx, sy = _validate_point_in_bounds(
         seed_x, seed_y, canvas_width=canvas_width, canvas_height=canvas_height
@@ -394,27 +403,26 @@ def apply_morphology_on_mask(
             message=f"Morphology radius must be between 1 and {max_morph_radius_px} px.",
         )
 
-    orig_bool = _decode_mask_png_array(
+    orig_u8 = decode_plate_mask_alpha_png(
         mask_png_bytes,
         expected_width=canvas_width,
         expected_height=canvas_height,
     )
-    u8 = np.where(orig_bool, np.uint8(255), np.uint8(0))
     ksize = (2 * radius_px) + 1
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
 
     if operation == "dilate":
-        out_u8 = cv2.dilate(u8, kernel)
+        out_raw = cv2.dilate(orig_u8, kernel)
     elif operation == "erode":
-        out_u8 = cv2.erode(u8, kernel)
+        out_raw = cv2.erode(orig_u8, kernel)
     elif operation == "open":
-        out_u8 = cv2.morphologyEx(u8, cv2.MORPH_OPEN, kernel)
+        out_raw = cv2.morphologyEx(orig_u8, cv2.MORPH_OPEN, kernel)
     else:
-        out_u8 = cv2.morphologyEx(u8, cv2.MORPH_CLOSE, kernel)
+        out_raw = cv2.morphologyEx(orig_u8, cv2.MORPH_CLOSE, kernel)
 
-    new_bool = out_u8 > 0
-    changed = int(np.count_nonzero(new_bool != orig_bool))
-    png_bytes, count, coverage, checksum = _encode_binary_mask_png(new_bool)
+    out_u8 = np.asarray(out_raw, dtype=np.uint8)
+    changed = int(np.count_nonzero(out_u8 != orig_u8))
+    png_bytes, count, coverage, checksum = _encode_alpha_mask_png(out_u8)
     return png_bytes, count, coverage, checksum, changed
 
 
@@ -627,28 +635,30 @@ def apply_operation_to_plate_states(
             canvas_width=canvas_width,
             canvas_height=canvas_height,
         )
-        src_bool = _decode_mask_png_array(
+        src_u8 = decode_plate_mask_alpha_png(
             src_plate.mask_png_bytes,
             expected_width=canvas_width,
             expected_height=canvas_height,
         )
-        dst_bool = _decode_mask_png_array(
+        dst_u8 = decode_plate_mask_alpha_png(
             dst_plate.mask_png_bytes,
             expected_width=canvas_width,
             expected_height=canvas_height,
         )
         label_id, comp, _, area = _component_at_seed(
-            src_bool, seed_x=sx, seed_y=sy, connectivity=conn
+            src_u8 > 0, seed_x=sx, seed_y=sy, connectivity=conn
         )
         if label_id == 0:
             raise SeparationEngineError(
                 code="NO_REGION_AT_SEED",
-                message="No foreground region exists at the clicked coordinate on the source plate.",
+                message=(
+                    "No foreground region exists at the clicked coordinate on the source plate."
+                ),
             )
-        new_src_bool = src_bool & ~comp
-        new_dst_bool = dst_bool | comp
-        src_png, src_cnt, src_cov, src_sha = _encode_binary_mask_png(new_src_bool)
-        dst_png, dst_cnt, dst_cov, dst_sha = _encode_binary_mask_png(new_dst_bool)
+        new_src_u8 = np.where(comp, np.uint8(0), src_u8)
+        new_dst_u8 = np.where(comp, np.maximum(dst_u8, src_u8), dst_u8)
+        src_png, src_cnt, src_cov, src_sha = _encode_alpha_mask_png(new_src_u8)
+        dst_png, dst_cnt, dst_cov, dst_sha = _encode_alpha_mask_png(new_dst_u8)
         next_states[src_idx] = _with_updated_stats(
             src_plate,
             mask_png_bytes=src_png,
@@ -679,19 +689,19 @@ def apply_operation_to_plate_states(
             )
         src_idx, src_plate = _find_plate(next_states, src_id)
         dst_idx, dst_plate = _find_plate(next_states, dst_id)
-        src_bool = _decode_mask_png_array(
+        src_u8 = decode_plate_mask_alpha_png(
             src_plate.mask_png_bytes,
             expected_width=canvas_width,
             expected_height=canvas_height,
         )
-        dst_bool = _decode_mask_png_array(
+        dst_u8 = decode_plate_mask_alpha_png(
             dst_plate.mask_png_bytes,
             expected_width=canvas_width,
             expected_height=canvas_height,
         )
-        merged_bool = dst_bool | src_bool
-        added_pixels = int(np.count_nonzero(src_bool & ~dst_bool))
-        dst_png, dst_cnt, dst_cov, dst_sha = _encode_binary_mask_png(merged_bool)
+        merged_u8 = np.maximum(dst_u8, src_u8)
+        added_pixels = int(np.count_nonzero((src_u8 > 0) & (dst_u8 == 0)))
+        dst_png, dst_cnt, dst_cov, dst_sha = _encode_alpha_mask_png(merged_u8)
         next_states[dst_idx] = _with_updated_stats(
             dst_plate,
             mask_png_bytes=dst_png,
@@ -715,11 +725,12 @@ def apply_operation_to_plate_states(
         split_mode: SplitMode = (
             "stray_islands" if split_mode_raw == "stray_islands" else "region"
         )
-        src_bool = _decode_mask_png_array(
+        src_u8 = decode_plate_mask_alpha_png(
             src_plate.mask_png_bytes,
             expected_width=canvas_width,
             expected_height=canvas_height,
         )
+        src_bool = src_u8 > 0
         conn = _parse_connectivity(int(parameters.get("connectivity", 8)))
         if split_mode == "region":
             if parameters.get("seed_x") is None or parameters.get("seed_y") is None:
@@ -763,8 +774,10 @@ def apply_operation_to_plate_states(
                 message="Split would move all pixels out of the active plate.",
             )
 
-        src_png, src_cnt, src_cov, src_sha = _encode_binary_mask_png(remaining_mask)
-        new_png, new_cnt, new_cov, new_sha = _encode_binary_mask_png(moved_mask)
+        remaining_u8 = np.where(moved_mask, np.uint8(0), src_u8)
+        moved_u8 = np.where(moved_mask, src_u8, np.uint8(0))
+        src_png, src_cnt, src_cov, src_sha = _encode_alpha_mask_png(remaining_u8)
+        new_png, new_cnt, new_cov, new_sha = _encode_alpha_mask_png(moved_u8)
 
         new_plate_id = str(parameters["new_plate_id"])
         new_name = str(parameters.get("new_plate_name") or f"{src_plate.name} (Split)")[

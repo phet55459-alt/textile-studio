@@ -860,6 +860,7 @@ def inspect_palette_plates_from_file(
         recommended_target_colours=recommended_target_colours,
         expected_plate_count=expected_plate_count,
         allow_unassigned=False,
+        source_rgb=rgb,
     )
 
     return PalettePlateInventory(
@@ -1242,6 +1243,7 @@ def build_separation_export_zip_from_file(
         max_delta_e=max_de,
         coverage_within_tolerance_percent=within_tol,
         allow_unassigned=False,
+        source_rgb=rgb,
     )
     if not validation.is_valid:
         first_err = next(

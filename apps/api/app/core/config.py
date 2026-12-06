@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     auth_rate_limit_requests: int = 10
     auth_rate_limit_window_seconds: int = 60
+    upload_rate_limit_requests: int = 30
+    upload_rate_limit_window_seconds: int = 60
+    processing_rate_limit_requests: int = 40
+    processing_rate_limit_window_seconds: int = 60
+    export_rate_limit_requests: int = 30
+    export_rate_limit_window_seconds: int = 60
 
     # Supabase configuration
     supabase_url: str | None = None
@@ -85,20 +91,38 @@ class Settings(BaseSettings):
     edit_max_morph_radius_px: int = Field(default=5, ge=1, le=20)
     edit_snapshot_interval: int = Field(default=5, ge=1, le=50)
 
+    # Phase 10/11+ Preflight & Export settings (SRS FR-PF-005, FR-EXP-002/009/012, CONF-05)
+    preflight_target_dpi: float | None = Field(default=None, ge=36.0, le=2400.0)
+    preflight_strict_dpi_blocking: bool = False
+    enable_tiff_export: bool = False
+    enable_psd_export: bool = True
+    enable_psd_multichannel_export: bool = True
+    export_download_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+
+    # Background task stall recovery ceiling (Phase 14 reliability)
+    stale_task_timeout_seconds: int = Field(default=1800, ge=1, le=86400)
+
+    # Phase 15 Deployment, Proxy, Monitoring & Temp Cleanup settings
+    trusted_hosts: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["*"])
+    forwarded_allow_ips: str = "127.0.0.1"
+    error_monitoring_webhook_url: SecretStr | None = None
+    error_monitoring_timeout_seconds: float = Field(default=2.0, ge=0.2, le=10.0)
+    temp_file_max_age_hours: int = Field(default=24, ge=1, le=720)
+
     @property
     def max_upload_size_bytes(self) -> int:
         """Maximum single upload byte ceiling derived from MAX_UPLOAD_SIZE_MB."""
         return self.max_upload_size_mb * 1024 * 1024
 
-    @field_validator("cors_origins", mode="before")
+    @field_validator("cors_origins", "trusted_hosts", mode="before")
     @classmethod
-    def parse_cors_origins(cls, value: object) -> list[str]:
-        """Support comma-separated CORS origins in environment files."""
+    def parse_csv_string_list(cls, value: object) -> list[str]:
+        """Support comma-separated CORS origins and trusted hostnames in environment files."""
         if isinstance(value, str):
-            return [origin.strip() for origin in value.split(",") if origin.strip()]
+            return [item.strip() for item in value.split(",") if item.strip()]
         if isinstance(value, list):
-            return [str(origin).strip() for origin in value if str(origin).strip()]
-        raise ValueError("CORS_ORIGINS must be a comma-separated string or list of origins.")
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("Comma-separated list value must be a string or list of strings.")
 
     @field_validator("allowed_upload_formats", mode="before")
     @classmethod
