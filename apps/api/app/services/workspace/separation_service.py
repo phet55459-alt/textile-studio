@@ -59,6 +59,11 @@ from app.services.tasks.reconciliation import reconcile_stale_tasks
 
 logger = logging.getLogger(__name__)
 
+# Minimum engravable feature (px): connected screen regions smaller than this are merged into
+# their surround unless the colour evidence says they are deliberate (accent dots, hairlines).
+DEFAULT_MIN_FEATURE_PX = 4
+SUPPORTED_MIN_FEATURE_PX = (0, 2, 4, 8, 16)
+
 
 def get_separation_config(settings: Settings) -> SeparationConfigRead:
     """Return configured limits and documented Phase 8/9 separation & editor options."""
@@ -67,16 +72,28 @@ def get_separation_config(settings: Settings) -> SeparationConfigRead:
         default_alpha_threshold=settings.analysis_alpha_threshold,
         max_image_pixels=settings.max_image_pixels,
         max_image_dimension_px=settings.max_image_dimension_px,
-        supported_mask_representation=MaskRepresentation.GRAYSCALE,
+        # Rotary screens are engraved from 1-bit masks: binary is the production default and
+        # grayscale remains available for soft-edge previews / tonal (halftone) workflows.
+        supported_mask_representation=MaskRepresentation.BINARY,
         supported_mask_representations=[MaskRepresentation.BINARY, MaskRepresentation.GRAYSCALE],
-        supported_min_speckle_px=[0, 2, 4, 8],
-        default_min_speckle_px=2,
+        supported_min_speckle_px=list(SUPPORTED_MIN_FEATURE_PX),
+        default_min_speckle_px=DEFAULT_MIN_FEATURE_PX,
         limits_provisional=True,
         max_brush_size_px=settings.edit_max_brush_size_px,
         max_morph_radius_px=settings.edit_max_morph_radius_px,
         enable_production_sensitive_ops=settings.enable_production_sensitive_plate_ops,
         snapshot_interval=settings.edit_snapshot_interval,
+        max_working_megapixels=settings.separation_max_working_megapixels,
     )
+
+
+def _coerce_processing_scale(value: object) -> int | Literal["auto"]:
+    """Stored run settings carry "auto" or 1-4; anything else falls back to automatic."""
+    if isinstance(value, bool):
+        return "auto"
+    if isinstance(value, int) and 1 <= value <= 4:
+        return value
+    return "auto"
 
 
 def _get_scoped_job(db: Session, *, organization_id: uuid.UUID, job_id: uuid.UUID) -> Job:
@@ -543,13 +560,13 @@ def start_job_separation(
         mask_representation = (
             payload.mask_representation
             if payload.mask_representation is not None
-            else (
-                MaskRepresentation.GRAYSCALE
-                if confirmed_palette.analysis_mode == AnalysisMode.QUANTIZED
-                else MaskRepresentation.BINARY
-            )
+            else MaskRepresentation.BINARY
         )
-        min_speckle_px = int(payload.min_speckle_px) if payload.min_speckle_px is not None else 2
+        min_speckle_px = (
+            int(payload.min_speckle_px)
+            if payload.min_speckle_px is not None
+            else DEFAULT_MIN_FEATURE_PX
+        )
 
     run_settings: dict[str, Any] = {
         "palette_id": str(confirmed_palette.id),
@@ -563,6 +580,15 @@ def start_job_separation(
         "ignore_transparent": ignore_transparent,
         "alpha_threshold": alpha_threshold,
         "selected_entry_count": sum(1 for e in confirmed_palette.entries if e.is_selected),
+        "denoise": payload.denoise or "auto",
+        "jpeg_repair": payload.jpeg_repair or "auto",
+        "smoothing": float(payload.smoothing) if payload.smoothing is not None else 1.0,
+        "detail_recovery": (
+            bool(payload.detail_recovery) if payload.detail_recovery is not None else True
+        ),
+        "processing_scale": (
+            payload.processing_scale if payload.processing_scale is not None else "auto"
+        ),
     }
 
     run = ProcessingRun(
@@ -830,6 +856,16 @@ def execute_separation_run(
                     mask_representation=mask_repr_mode,
                     min_speckle_px=min_speckle_arg,
                     region_provider=region_provider,
+                    denoise=str(run_settings.get("denoise") or "auto"),  # type: ignore[arg-type]
+                    jpeg_repair=str(run_settings.get("jpeg_repair") or "auto"),  # type: ignore[arg-type]
+                    smoothing=float(run_settings.get("smoothing", 1.0)),
+                    detail_recovery=bool(run_settings.get("detail_recovery", True)),
+                    processing_scale=_coerce_processing_scale(
+                        run_settings.get("processing_scale", "auto")
+                    ),
+                    max_working_megapixels=settings.separation_max_working_megapixels,
+                    source_dpi=source_asset.embedded_dpi_x,
+                    target_dpi=settings.export_default_output_dpi,
                     source_revision_id=str(revision.id),
                     max_image_pixels=settings.max_image_pixels,
                     max_image_dimension_px=settings.max_image_dimension_px,
@@ -895,6 +931,7 @@ def execute_separation_run(
                 "transparent_pixels": sep_result.transparent_pixels,
                 "unassigned_pixels": sep_result.unassigned_pixels,
                 "generated_at": sep_result.generated_at_iso,
+                "input_report": sep_result.input_report,
                 "validation": (
                     validation_report_to_dict(sep_result.validation)
                     if sep_result.validation is not None

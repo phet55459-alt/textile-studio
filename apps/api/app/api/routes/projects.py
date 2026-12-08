@@ -15,6 +15,7 @@ from app.schemas.workspace import (
     DashboardSummaryResponse,
     JobCreateInProject,
     JobDetailRead,
+    JobProgress,
     JobUpdateRequest,
     PaginatedJobsResponse,
     PaginatedProjectsResponse,
@@ -175,17 +176,23 @@ def list_organization_jobs(
     project_id: Annotated[uuid.UUID | None, Query()] = None,
     q: Annotated[str | None, Query(max_length=120)] = None,
     job_status: Annotated[JobStatus | None, Query(alias="status")] = None,
+    progress: Annotated[list[JobProgress] | None, Query(max_length=4)] = None,
     sort: Annotated[JobSortOption, Query()] = JobSortOption.UPDATED_DESC,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> PaginatedJobsResponse:
-    """Search, filter, sort, and paginate production jobs across the organization."""
+    """Search, filter, sort, and paginate production jobs across the organization.
+
+    `progress` (repeatable) filters by Studio progress: new, colours_confirmed,
+    screens_ready or exported.
+    """
     return list_jobs(
         db,
         tenant=tenant,
         project_id=project_id,
         q=q,
         status=job_status,
+        progress=set(progress) if progress else None,
         sort=sort,
         page=page,
         page_size=page_size,

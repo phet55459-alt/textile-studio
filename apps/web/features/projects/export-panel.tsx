@@ -126,10 +126,19 @@ export function ExportPanel({
   const [psdSpotChannelMode, setPsdSpotChannelMode] = useState<"multichannel" | "rgb_plus_spot">(
     "multichannel"
   );
+  const [includeTiffScreens, setIncludeTiffScreens] = useState(false);
+  const [tiffCompression, setTiffCompression] = useState<"group4" | "lzw" | "none">("group4");
+  const [tiffPolarity, setTiffPolarity] = useState<"ink_black" | "ink_white">("ink_black");
+  const [trapPx, setTrapPx] = useState(0);
+  // Production resolution: every deliverable is rendered at this dpi ("native" = no resampling).
+  const [outputDpi, setOutputDpi] = useState<string>("300");
+  const [sourceDpi, setSourceDpi] = useState<string>("auto");
   const [includeJsonManifest, setIncludeJsonManifest] = useState(true);
   const [includeCsvManifest, setIncludeCsvManifest] = useState(true);
   const [includeZipBundle, setIncludeZipBundle] = useState(true);
   const [warningAcknowledged, setWarningAcknowledged] = useState(false);
+  const [checkRepeatSeams, setCheckRepeatSeams] = useState(false);
+  const [screenCircumferenceMm, setScreenCircumferenceMm] = useState<string>("");
 
   const [runningPreflight, setRunningPreflight] = useState(false);
   const [creatingExport, setCreatingExport] = useState(false);
@@ -285,6 +294,15 @@ export function ExportPanel({
     if (includePsdMultichannel || exportFormat === "psd_multichannel") {
       items.push("Multichannel Spot-Channel PSD (.psd)");
     }
+    if (includeTiffScreens || exportFormat === "tiff_plates") {
+      items.push("1-bit TIFF engraving screen per colour");
+    }
+    if (outputDpi !== "native") {
+      items.push(`all screens rendered at ${outputDpi} dpi`);
+    }
+    if (trapPx > 0) {
+      items.push(`${trapPx} px trapping (lighter inks spread under darker)`);
+    }
     if (includeJsonManifest || exportFormat === "json_manifest") {
       items.push("JSON manifest");
     }
@@ -302,7 +320,10 @@ export function ExportPanel({
     includePngPlates,
     includePsdLayered,
     includePsdMultichannel,
+    includeTiffScreens,
     includeZipBundle,
+    outputDpi,
+    trapPx,
   ]);
 
   async function handleRunPreflight() {
@@ -312,7 +333,11 @@ export function ExportPanel({
     setRunningPreflight(true);
     setActionError(null);
     try {
-      const report = await runRevisionPreflight(organizationId, job.id, selectedRevisionId);
+      const circumference = Number.parseFloat(screenCircumferenceMm);
+      const report = await runRevisionPreflight(organizationId, job.id, selectedRevisionId, {
+        check_repeat_seams: checkRepeatSeams,
+        screen_circumference_mm: Number.isFinite(circumference) ? circumference : null,
+      });
       setWarningAcknowledged(false);
       await loadExportState();
       if (report.has_blocking_errors) {
@@ -352,6 +377,16 @@ export function ExportPanel({
           : false,
         psd_spot_solidity: Math.min(100, Math.max(1, Math.round(psdSpotSolidity || 85))),
         psd_spot_channel_mode: psdSpotChannelMode,
+        include_tiff_screens: tiffEnabled
+          ? includeTiffScreens || exportFormat === "tiff_plates"
+          : false,
+        tiff_compression: tiffCompression,
+        tiff_polarity: tiffPolarity,
+        trap_px: Math.min(16, Math.max(0, Math.round(trapPx || 0))),
+        ...(outputDpi === "native"
+          ? { native_resolution: true }
+          : { output_dpi: Number.parseInt(outputDpi, 10) }),
+        source_dpi_override: sourceDpi === "auto" ? null : Number.parseInt(sourceDpi, 10),
         include_json_manifest: includeJsonManifest,
         include_csv_manifest: includeCsvManifest,
         include_zip_bundle: includeZipBundle,
@@ -454,6 +489,9 @@ export function ExportPanel({
   const psdMultichannelEnabled = Boolean(psdMultichannelCapability?.enabled);
   const spotSelected =
     psdMultichannelEnabled && (includePsdMultichannel || exportFormat === "psd_multichannel");
+  const tiffCapability = capabilities.find((c) => c.format_key === "tiff_plates");
+  const tiffEnabled = Boolean(tiffCapability?.enabled);
+  const tiffSelected = tiffEnabled && (includeTiffScreens || exportFormat === "tiff_plates");
   const exportsList = exportState?.exports ?? [];
   const preflightForSelected =
     activePreflight && activePreflight.revision_id === selectedRevisionId ? activePreflight : null;
@@ -494,8 +532,10 @@ export function ExportPanel({
     { value: "csv_manifest", label: "CSV Manifest (.csv or inside .zip)" },
     {
       value: "tiff_plates",
-      label: "TIFF Plates — Disabled (Awaiting Export Contract)",
-      disabled: true,
+      label: tiffEnabled
+        ? "1-bit TIFF Screens for Engraving (.zip)"
+        : "1-bit TIFF Screens — Disabled",
+      disabled: !tiffEnabled,
     },
   ];
 
@@ -588,6 +628,33 @@ export function ExportPanel({
                 )}
               </div>
             </div>
+
+            {/* Rotary preflight options */}
+            {canRunPreflight && (
+              <div className="grid gap-3 rounded-md border border-border-subtle bg-subtle/30 p-3 md:grid-cols-2 md:items-end">
+                <Checkbox
+                  label="Check repeat seams"
+                  description="Warn when the artwork edges do not join as a straight or half-drop repeat. Leave off for placement prints."
+                  checked={checkRepeatSeams}
+                  onChange={(e) => setCheckRepeatSeams(e.target.checked)}
+                />
+                <Select
+                  label="Rotary screen circumference"
+                  value={screenCircumferenceMm}
+                  onChange={(e) => setScreenCircumferenceMm(e.target.value)}
+                  options={[
+                    { value: "", label: "Not checked" },
+                    { value: "640", label: "640 mm" },
+                    { value: "725", label: "725 mm" },
+                    { value: "819", label: "819 mm" },
+                    { value: "914", label: "914 mm" },
+                    { value: "1018", label: "1018 mm" },
+                    { value: "1222", label: "1222 mm" },
+                  ]}
+                  hint="Checks that the vertical repeat (from the artwork DPI) divides the screen circumference."
+                />
+              </div>
+            )}
 
             {/* Preflight Report Findings */}
             <div className="space-y-3 rounded-md border border-border-subtle p-4">
@@ -702,6 +769,9 @@ export function ExportPanel({
                       setIncludeJsonManifest(false);
                       setIncludeCsvManifest(false);
                       setIncludeZipBundle(false);
+                    } else if (nextFmt === "tiff_plates") {
+                      setIncludeTiffScreens(true);
+                      setIncludeZipBundle(true);
                     } else if (nextFmt === "zip_bundle" || nextFmt === "png_plates") {
                       if (
                         exportFormat === "psd_layered" ||
@@ -772,6 +842,13 @@ export function ExportPanel({
                     exportFormat === "psd_multichannel"
                   }
                   onChange={(e) => setIncludePsdMultichannel(e.target.checked)}
+                />
+                <Checkbox
+                  label="1-bit TIFF Screens (engraving)"
+                  description="One 1-bit TIFF per rotary screen at the artwork DPI, for laser / wax / inkjet engravers"
+                  checked={tiffSelected}
+                  disabled={!canCreateExport || !tiffEnabled || exportFormat === "tiff_plates"}
+                  onChange={(e) => setIncludeTiffScreens(e.target.checked)}
                 />
                 <Checkbox
                   label="JSON Manifest"
@@ -856,6 +933,96 @@ export function ExportPanel({
                   />
                 </div>
               )}
+
+              {/* Production resolution: screens are re-rendered with sub-pixel edges */}
+              <div className="grid gap-4 rounded border border-border-subtle bg-subtle/30 p-3 md:grid-cols-2">
+                <Select
+                  label="Output Resolution"
+                  value={outputDpi}
+                  onChange={(e) => setOutputDpi(e.target.value)}
+                  options={[
+                    { value: "300", label: "300 dpi (production standard)" },
+                    { value: "600", label: "600 dpi" },
+                    { value: "1200", label: "1200 dpi" },
+                    { value: "native", label: "Native artwork resolution" },
+                  ]}
+                  disabled={!canCreateExport}
+                  hint="All screens, TIFFs and PSDs are rendered at this resolution at the design's print size. Edges are rebuilt from the artwork's anti-aliasing, so curves stay smooth instead of becoming pixel staircases."
+                />
+                <Select
+                  label="Source Artwork Resolution"
+                  value={sourceDpi}
+                  onChange={(e) => setSourceDpi(e.target.value)}
+                  options={[
+                    { value: "auto", label: "Auto (from file, else 72 dpi)" },
+                    { value: "72", label: "72 dpi" },
+                    { value: "96", label: "96 dpi" },
+                    { value: "150", label: "150 dpi" },
+                    { value: "200", label: "200 dpi" },
+                    { value: "300", label: "300 dpi" },
+                  ]}
+                  disabled={!canCreateExport || outputDpi === "native"}
+                  hint="Sets the print size. Override when the file was saved with a wrong or missing resolution."
+                />
+              </div>
+
+              {/* Rotary production: trapping applies to every production deliverable */}
+              <div className="grid gap-4 rounded border border-border-subtle bg-subtle/30 p-3 md:grid-cols-3">
+                <Select
+                  label="Trapping (registration overlap)"
+                  value={String(trapPx)}
+                  onChange={(e) => {
+                    const raw = Number.parseInt(e.target.value, 10);
+                    setTrapPx(Number.isFinite(raw) ? raw : 0);
+                  }}
+                  options={[
+                    { value: "0", label: "Off — knock-out (no overlap)" },
+                    { value: "1", label: "1 px" },
+                    { value: "2", label: "2 px" },
+                    { value: "3", label: "3 px" },
+                    { value: "4", label: "4 px" },
+                    { value: "6", label: "6 px" },
+                    { value: "8", label: "8 px" },
+                  ]}
+                  disabled={!canCreateExport}
+                  hint="Lighter inks spread under darker neighbours so registration drift never shows bare fabric. The saved separation is not changed."
+                />
+                {tiffSelected && (
+                  <>
+                    <Select
+                      label="TIFF Compression"
+                      value={tiffCompression}
+                      onChange={(e) =>
+                        setTiffCompression(
+                          e.target.value === "lzw"
+                            ? "lzw"
+                            : e.target.value === "none"
+                              ? "none"
+                              : "group4"
+                        )
+                      }
+                      options={[
+                        { value: "group4", label: "CCITT Group 4 (standard for 1-bit)" },
+                        { value: "lzw", label: "LZW" },
+                        { value: "none", label: "Uncompressed" },
+                      ]}
+                      disabled={!canCreateExport}
+                    />
+                    <Select
+                      label="Screen Polarity"
+                      value={tiffPolarity}
+                      onChange={(e) =>
+                        setTiffPolarity(e.target.value === "ink_white" ? "ink_white" : "ink_black")
+                      }
+                      options={[
+                        { value: "ink_black", label: "Ink black on white (positive)" },
+                        { value: "ink_white", label: "Ink white on black (negative)" },
+                      ]}
+                      disabled={!canCreateExport}
+                    />
+                  </>
+                )}
+              </div>
 
               {/* Disabled / Contract-Gated Formats (CONF-05, FR-EXP-012) */}
               {capabilities.some((c) => !c.enabled) && (

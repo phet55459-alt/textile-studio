@@ -63,6 +63,8 @@ def test_validate_deployment_settings_passes_hardened_production_config() -> Non
         trusted_hosts="api.textile.example",
         storage_backend="s3",
         supabase_url="https://project.supabase.co",
+        # Placeholder, passed explicitly so the result never depends on the shell environment.
+        supabase_anon_key="sb_publishable_placeholder_value",
         supabase_service_role_key="sb_secret_runtime_only_value",
         object_storage_bucket="textile-studio-private",
     )
@@ -91,6 +93,9 @@ def test_lifespan_blocks_unsafe_staging_startup_and_boots_hardened_staging(tmp_p
         cors_origins="https://staging.textile.example",
         trusted_hosts="testserver,api.staging.example",
         cookie_secure=True,
+        # Placeholders, passed explicitly so the result never depends on the shell environment.
+        supabase_url="https://project.supabase.co",
+        supabase_anon_key="sb_publishable_placeholder_value",
     )
     with TestClient(create_app(safe_staging)) as client:
         assert client.get("/api/v1/health").status_code == 200
@@ -268,4 +273,4 @@ def test_local_backup_restore_drill_passes() -> None:
     assert result.checksum_mismatches == 0
     assert result.objects_verified == 1
     assert result.tables_verified >= 20
-    assert result.alembic_head == "20261203_0013"
+    assert result.alembic_head == "20261208_0015"

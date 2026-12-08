@@ -286,6 +286,16 @@ def run_revision_preflight(
                 if (sep_set is not None and sep_set.mask_representation.value == "grayscale")
                 else "binary"
             ),
+            check_repeat_seams=(
+                payload.check_repeat_seams
+                if payload is not None and payload.check_repeat_seams is not None
+                else settings.preflight_check_repeat_seams
+            ),
+            screen_circumference_mm=(
+                payload.screen_circumference_mm
+                if payload is not None and payload.screen_circumference_mm is not None
+                else settings.preflight_screen_circumference_mm
+            ),
         )
     )
 

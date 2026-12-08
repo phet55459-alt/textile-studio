@@ -6,16 +6,18 @@ import shutil
 import tempfile
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ContextManager, Literal, Protocol
+from typing import Literal, Protocol
 
 import httpx
 
 from app.core.config import Settings
 from app.core.enums import StorageBackendType
 from app.core.errors import NotFoundError, PayloadTooLargeError, ServiceUnavailableError
+
+_MISSING_MESSAGE = "Stored asset data was not found."
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,7 @@ class PrivateStorageBackend(Protocol):
 
     def delete_object(self, storage_key: str) -> None: ...
 
-    def open_local_copy(self, storage_key: str) -> ContextManager[Path]: ...
+    def open_local_copy(self, storage_key: str) -> AbstractContextManager[Path]: ...
 
 
 def _validate_storage_key(storage_key: str) -> str:
@@ -162,19 +164,23 @@ class LocalStorageBackend:
     def read_bytes(self, storage_key: str) -> bytes:
         path = self._safe_resolve(storage_key)
         if not path.is_file():
-            raise NotFoundError(code="ASSET_FILE_MISSING", message="Stored asset data was not found.")
+            raise NotFoundError(code="ASSET_FILE_MISSING", message=_MISSING_MESSAGE)
         return path.read_bytes()
 
     def iter_chunks(self, storage_key: str, *, chunk_size: int = 65_536) -> Iterator[bytes]:
+        # Not a generator itself: a missing file must fail here, before a streaming response
+        # has sent "200 OK", not halfway through the download.
         path = self._safe_resolve(storage_key)
         if not path.is_file():
-            raise NotFoundError(code="ASSET_FILE_MISSING", message="Stored asset data was not found.")
-        with path.open("rb") as handle:
-            while True:
-                chunk = handle.read(chunk_size)
-                if not chunk:
-                    break
-                yield chunk
+            raise NotFoundError(code="ASSET_FILE_MISSING", message=_MISSING_MESSAGE)
+        handle = path.open("rb")
+
+        def _chunks() -> Iterator[bytes]:
+            with handle:
+                while chunk := handle.read(chunk_size):
+                    yield chunk
+
+        return _chunks()
 
     def delete_object(self, storage_key: str) -> None:
         path = self._safe_resolve(storage_key)
@@ -185,7 +191,7 @@ class LocalStorageBackend:
         """Yield a readable local path without duplicating already-local assets."""
         path = self._safe_resolve(storage_key)
         if not path.is_file():
-            raise NotFoundError(code="ASSET_FILE_MISSING", message="Stored asset data was not found.")
+            raise NotFoundError(code="ASSET_FILE_MISSING", message=_MISSING_MESSAGE)
         yield path
 
 
@@ -267,7 +273,7 @@ class SupabaseS3StorageBackend:
     def read_bytes(self, storage_key: str) -> bytes:
         resp = httpx.get(self._object_url(storage_key), headers=self._headers(), timeout=60.0)
         if resp.status_code == 404:
-            raise NotFoundError(code="ASSET_FILE_MISSING", message="Stored asset data was not found.")
+            raise NotFoundError(code="ASSET_FILE_MISSING", message=_MISSING_MESSAGE)
         if resp.status_code >= 400:
             raise ServiceUnavailableError(
                 code="STORAGE_READ_FAILED",
@@ -276,22 +282,39 @@ class SupabaseS3StorageBackend:
         return resp.content
 
     def iter_chunks(self, storage_key: str, *, chunk_size: int = 65_536) -> Iterator[bytes]:
-        with httpx.stream(
-            "GET",
-            self._object_url(storage_key),
-            headers=self._headers(),
-            timeout=60.0,
-        ) as resp:
-            if resp.status_code == 404:
-                raise NotFoundError(
-                    code="ASSET_FILE_MISSING", message="Stored asset data was not found."
-                )
-            if resp.status_code >= 400:
-                raise ServiceUnavailableError(
-                    code="STORAGE_READ_FAILED",
-                    message="Unable to stream asset from private object storage.",
-                )
-            yield from resp.iter_bytes(chunk_size=chunk_size)
+        # The request is made and checked before returning, so a missing object or a storage
+        # outage becomes a clean 404/503 instead of a download that breaks after "200 OK".
+        client = httpx.Client(timeout=60.0)
+        try:
+            resp = client.send(
+                client.build_request("GET", self._object_url(storage_key), headers=self._headers()),
+                stream=True,
+            )
+        except httpx.HTTPError as exc:
+            client.close()
+            raise ServiceUnavailableError(
+                code="STORAGE_READ_FAILED",
+                message="Unable to stream asset from private object storage.",
+            ) from exc
+        if resp.status_code >= 400:
+            status = resp.status_code
+            resp.close()
+            client.close()
+            if status == 404:
+                raise NotFoundError(code="ASSET_FILE_MISSING", message=_MISSING_MESSAGE)
+            raise ServiceUnavailableError(
+                code="STORAGE_READ_FAILED",
+                message="Unable to stream asset from private object storage.",
+            )
+
+        def _chunks() -> Iterator[bytes]:
+            try:
+                yield from resp.iter_bytes(chunk_size=chunk_size)
+            finally:
+                resp.close()
+                client.close()
+
+        return _chunks()
 
     def delete_object(self, storage_key: str) -> None:
         httpx.delete(self._object_url(storage_key), headers=self._headers(), timeout=30.0)

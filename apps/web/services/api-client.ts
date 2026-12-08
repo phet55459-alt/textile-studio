@@ -22,6 +22,7 @@ import type {
   JobExportState,
   JobRevisionsState,
   JobSeparationState,
+  JobProgress,
   JobSortOption,
   JobStatus,
   MembershipSummary,
@@ -549,6 +550,8 @@ export async function listJobs(
     project_id?: string;
     q?: string;
     status?: JobStatus | "";
+    /** Studio progress stages to include (any of them). */
+    progress?: readonly JobProgress[];
     sort?: JobSortOption;
     page?: number;
     page_size?: number;
@@ -563,6 +566,9 @@ export async function listJobs(
   }
   if (params?.status) {
     sp.set("status", params.status);
+  }
+  for (const stage of params?.progress ?? []) {
+    sp.append("progress", stage);
   }
   if (params?.sort) {
     sp.set("sort", params.sort);
@@ -1201,6 +1207,16 @@ export interface StartJobSeparationPayload {
   tolerance_delta_e?: number | null;
   ignore_transparent?: boolean | null;
   alpha_threshold?: number | null;
+  /** Artwork cleanup before separation (null = automatic per file). */
+  denoise?: "auto" | "off" | "light" | "medium" | "strong" | null;
+  /** Rebuild JPEG colour detail from sharp lightness (null = automatic). */
+  jpeg_repair?: "auto" | "on" | "off" | null;
+  /** Edge smoothing strength 0..3 (1 = default). */
+  smoothing?: number | null;
+  /** Recover hairlines, outlines and small dots (default on). */
+  detail_recovery?: boolean | null;
+  /** Working resolution of the screens: auto (2-4x for web-size art) or 1-4. */
+  processing_scale?: "auto" | 1 | 2 | 3 | 4 | null;
   idempotency_key?: string | null;
 }
 
@@ -1424,7 +1440,11 @@ export async function runRevisionPreflight(
   organizationId: string,
   jobId: string,
   revisionId: string,
-  payload?: { target_dpi?: number | null }
+  payload?: {
+    target_dpi?: number | null;
+    check_repeat_seams?: boolean | null;
+    screen_circumference_mm?: number | null;
+  }
 ): Promise<PreflightReportItem> {
   return requestJson<PreflightReportItem>(
     `/api/v1/organizations/${organizationId}/jobs/${jobId}/revisions/${revisionId}/preflight`,

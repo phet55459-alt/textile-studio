@@ -850,8 +850,9 @@ describe("Phase 7 Colour Analysis and Palette Panel", () => {
       expect(quantRadio).toBeChecked();
     });
 
+    // Auto ink detection is the default for quantized analysis.
     const primaryQuantBtn = screen.getByRole("button", {
-      name: "Re-run Colour Analysis (Quantized · 12)",
+      name: "Re-run Colour Analysis (Quantized · Auto)",
     });
     fireEvent.click(primaryQuantBtn);
 
@@ -860,7 +861,8 @@ describe("Phase 7 Colour Analysis and Palette Panel", () => {
     });
     expect(postedBodies[0]).toMatchObject({
       mode: "quantized",
-      target_colour_count: 12,
+      auto_colour_count: true,
+      target_colour_count: null,
       source_asset_id: "asset-873-b",
       ignore_transparent: true,
       palette_name: "873 Screen Palette",
@@ -971,7 +973,7 @@ describe("Phase 7 Colour Analysis and Palette Panel", () => {
 
     expect(quantRadio).toBeChecked();
     expect(
-      screen.getByRole("button", { name: "Run Colour Analysis (Quantized · 12)" })
+      screen.getByRole("button", { name: "Run Colour Analysis (Quantized · Auto)" })
     ).toBeInTheDocument();
 
     // User can explicitly click Exact and parent rerender preserves their choice; clicking
@@ -986,14 +988,15 @@ describe("Phase 7 Colour Analysis and Palette Panel", () => {
     expect(exactRadio).toBeChecked();
 
     fireEvent.click(quantRadio);
-    fireEvent.click(screen.getByRole("button", { name: "Run Colour Analysis (Quantized · 12)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run Colour Analysis (Quantized · Auto)" }));
 
     await waitFor(() => {
       expect(postedBodies).toHaveLength(1);
     });
     expect(postedBodies[0]).toMatchObject({
       mode: "quantized",
-      target_colour_count: 12,
+      auto_colour_count: true,
+      target_colour_count: null,
       source_asset_id: "asset-216k",
       ignore_transparent: true,
     });
@@ -1368,7 +1371,8 @@ describe("Phase 7 Colour Analysis and Palette Panel", () => {
     fireEvent.change(screen.getByLabelText("Extraction strategy"), {
       target: { value: "spot_graphic" },
     });
-    fireEvent.click(screen.getByRole("checkbox", { name: /Auto-detect optimal ink count/i }));
+    // Auto ink detection is on by default.
+    expect(screen.getByRole("checkbox", { name: /Auto-detect optimal ink count/i })).toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Run Colour Analysis (Quantized · Auto)" }));
 
     await waitFor(() => {

@@ -15,7 +15,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { DropdownMenu } from "@/components/ui/dropdown-menu";
-import { Checkbox, Input, Textarea } from "@/components/ui/input";
+import { HintLayer, tip } from "@/components/ui/hint-layer";
+import { Checkbox, Input, PasswordInput, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { DataTable, TablePagination } from "@/components/ui/table";
 import { Tabs } from "@/components/ui/tabs";
@@ -48,6 +49,7 @@ function makeMePayload() {
       "org:dashboard:view",
       "project:view",
       "project:create",
+      "artwork:upload",
       "member:manage",
       "org:settings:manage",
       "audit:view",
@@ -119,11 +121,20 @@ describe("Phase 4 application shell and reusable design system", () => {
 
     await waitFor(() => {
       const primaryNav = screen.getByRole("navigation", { name: "Primary" });
-      expect(within(primaryNav).getByRole("link", { name: "Dashboard" })).toHaveAttribute(
+      expect(within(primaryNav).getByRole("link", { name: "Studio" })).toHaveAttribute(
         "aria-current",
         "page"
       );
     });
+
+    // Simplified navigation: designs first, no workspace hop for single-workspace users.
+    const primaryNav = screen.getByRole("navigation", { name: "Primary" });
+    expect(within(primaryNav).getByRole("link", { name: "Designs" })).toHaveAttribute(
+      "href",
+      "/designs"
+    );
+    expect(within(primaryNav).queryByRole("link", { name: "Workspaces" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "New design" })).toHaveAttribute("href", "/dashboard");
 
     // Breadcrumb marks current item accessibly
     expect(screen.getByRole("navigation", { name: "Breadcrumb" })).toBeInTheDocument();
@@ -288,7 +299,7 @@ describe("Phase 4 application shell and reusable design system", () => {
     expect(screen.queryByRole("region", { name: "Notifications" })).not.toBeInTheDocument();
   });
 
-  it("presents API-backed Projects list and enables New project only for permitted roles", async () => {
+  it("presents API-backed Projects list and enables New collection only for permitted roles", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.endsWith("/api/v1/me")) {
@@ -323,9 +334,49 @@ describe("Phase 4 application shell and reusable design system", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "Projects & Jobs" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Collections" })).toBeInTheDocument();
     });
-    expect(await screen.findByRole("button", { name: "New project" })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "New collection" })).toBeEnabled();
     expect(screen.getByText("No projects in this workspace yet")).toBeInTheDocument();
+  });
+
+  it("shows a hover hint with title and shortcut, links it for screen readers, and hides it", async () => {
+    render(
+      <>
+        <HintLayer />
+        <button type="button" {...tip("Zooms the canvas in", { title: "Zoom in", kbd: "+" })}>
+          Zoom
+        </button>
+        <span>elsewhere</span>
+      </>
+    );
+    const button = screen.getByRole("button", { name: "Zoom" });
+    fireEvent.pointerOver(button, { pointerType: "mouse" });
+    const hint = await screen.findByRole("tooltip");
+    expect(hint).toHaveTextContent("Zoom in");
+    expect(hint).toHaveTextContent("Zooms the canvas in");
+    expect(within(hint).getByText("+").tagName).toBe("KBD");
+    expect(button).toHaveAccessibleDescription(/Zooms the canvas in/);
+
+    // Touch never shows hints; a press or Esc hides one that is open.
+    fireEvent.pointerDown(button);
+    await waitFor(() => expect(screen.queryByRole("tooltip")).not.toBeInTheDocument());
+    expect(button.getAttribute("aria-describedby") ?? "").not.toContain("ts-hint");
+    // jsdom's synthetic pointer events carry no pointerType, so build a touch one by hand.
+    const touch = new MouseEvent("pointerover", { bubbles: true });
+    Object.defineProperty(touch, "pointerType", { value: "touch" });
+    button.dispatchEvent(touch);
+    await new Promise((r) => setTimeout(r, 600));
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  it("lets a password be shown to check it before submitting", () => {
+    render(<PasswordInput label="Password" value="Secret-1" onChange={() => undefined} />);
+    const field = screen.getByLabelText("Password");
+    expect(field).toHaveAttribute("type", "password");
+    fireEvent.click(screen.getByRole("button", { name: "Show password" }));
+    expect(field).toHaveAttribute("type", "text");
+    fireEvent.click(screen.getByRole("button", { name: "Hide password" }));
+    expect(field).toHaveAttribute("type", "password");
   });
 });

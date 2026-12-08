@@ -13,6 +13,7 @@ from app.api.dependencies.auth import (
     get_current_auth_context,
     require_permission,
 )
+from app.api.responses import attachment_disposition
 from app.core.config import Settings, get_settings
 from app.core.enums import PermissionCode
 from app.core.rate_limit import rate_limit
@@ -176,6 +177,6 @@ def download_artwork_source(
         headers={
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": attachment_disposition(filename),
         },
     )

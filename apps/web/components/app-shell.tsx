@@ -7,19 +7,21 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, type DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import { tip } from "@/components/ui/hint-layer";
 import {
   BuildingIcon,
   CloseIcon,
-  DashboardIcon,
   FolderIcon,
+  GridIcon,
   LogOutIcon,
   MenuIcon,
+  PlusIcon,
   SettingsIcon,
   SidebarCollapseIcon,
   SidebarExpandIcon,
+  SparkleIcon,
   UserIcon,
 } from "@/components/ui/icons";
-import { Tooltip } from "@/components/ui/tooltip";
 import { useAuth } from "@/features/auth/auth-context";
 import { cn } from "@/lib/cn";
 
@@ -27,6 +29,8 @@ interface NavEntry {
   href: string;
   matchPrefix: string;
   label: string;
+  /** One line shown on hover: what the page is for. */
+  hint: string;
   icon: ReactNode;
 }
 
@@ -50,6 +54,12 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
   useEffect(() => {
     setDrawerOpen(false);
   }, [pathname]);
+
+  // The design workspace is canvas-first: give it the room by folding the sidebar.
+  const onWorkspace = pathname.startsWith("/jobs/");
+  useEffect(() => {
+    setSidebarCollapsed(onWorkspace);
+  }, [onWorkspace]);
 
   useEffect(() => {
     const dialog = drawerRef.current;
@@ -125,15 +135,17 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
     if (matchPrefix === "/") {
       return pathname === "/";
     }
-    if (matchPrefix === "/projects") {
+    if (matchPrefix === "/designs") {
       return (
-        pathname === "/projects" ||
-        pathname.startsWith("/projects/") ||
-        pathname.startsWith("/jobs/")
+        pathname === "/designs" || pathname.startsWith("/designs/") || pathname.startsWith("/jobs/")
       );
     }
     return pathname === matchPrefix || pathname.startsWith(`${matchPrefix}/`);
   };
+
+  const hasMultipleWorkspaces = (me?.memberships.length ?? 0) > 1;
+  const canCreateDesign = hasPermission("project:create") && hasPermission("artwork:upload");
+  const isWorkspacePage = pathname.startsWith("/jobs/");
 
   const canAccessSettings =
     hasPermission("org:settings:manage") ||
@@ -145,15 +157,24 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
         {
           href: "/dashboard",
           matchPrefix: "/dashboard",
-          label: "Dashboard",
-          icon: <DashboardIcon className="h-4 w-4 shrink-0" />,
+          label: "Studio",
+          hint: "Start a new design or pick up where you left off.",
+          icon: <SparkleIcon className="h-4 w-4 shrink-0" />,
         },
         ...(hasPermission("project:view")
           ? [
               {
+                href: "/designs",
+                matchPrefix: "/designs",
+                label: "Designs",
+                hint: "Every design in this workspace, with its progress.",
+                icon: <GridIcon className="h-4 w-4 shrink-0" />,
+              },
+              {
                 href: "/projects",
                 matchPrefix: "/projects",
-                label: "Projects",
+                label: "Collections",
+                hint: "Group designs by customer, season or order.",
                 icon: <FolderIcon className="h-4 w-4 shrink-0" />,
               },
             ]
@@ -164,27 +185,38 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                 href: "/settings/organization",
                 matchPrefix: "/settings",
                 label: "Settings",
+                hint: "Workspace details, team members and the activity log.",
                 icon: <SettingsIcon className="h-4 w-4 shrink-0" />,
               },
             ]
           : []),
-        {
-          href: "/workspaces/select",
-          matchPrefix: "/workspaces",
-          label: "Workspaces",
-          icon: <BuildingIcon className="h-4 w-4 shrink-0" />,
-        },
+        // Workspaces only matter to people who belong to more than one.
+        ...(hasMultipleWorkspaces
+          ? [
+              {
+                href: "/workspaces/select",
+                matchPrefix: "/workspaces",
+                label: "Workspaces",
+                hint: "Switch to another workspace you belong to.",
+                icon: <BuildingIcon className="h-4 w-4 shrink-0" />,
+              },
+            ]
+          : []),
       ]
     : [];
 
   const userMenuItems: DropdownMenuItem[] = isAuthenticated
     ? [
-        {
-          id: "workspaces",
-          label: "Switch workspace",
-          href: "/workspaces/select",
-          icon: <BuildingIcon className="h-4 w-4 text-muted" />,
-        },
+        ...(hasMultipleWorkspaces
+          ? [
+              {
+                id: "workspaces",
+                label: "Switch workspace",
+                href: "/workspaces/select",
+                icon: <BuildingIcon className="h-4 w-4 text-muted" />,
+              },
+            ]
+          : []),
         ...(canAccessSettings
           ? [
               {
@@ -268,11 +300,11 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
       <aside
         aria-label="Sidebar"
         className={cn(
-          "hidden shrink-0 flex-col border-r border-border bg-surface transition-[width] duration-150 lg:flex",
+          "sticky top-0 hidden h-screen shrink-0 flex-col border-r border-border-subtle bg-canvas transition-[width] duration-150 lg:flex",
           sidebarCollapsed ? "w-[4.25rem]" : "w-60"
         )}
       >
-        <div className="flex h-14 items-center justify-between border-b border-border-subtle px-3">
+        <div className="flex h-14 items-center justify-between px-3">
           <Link
             href="/dashboard"
             className={cn(
@@ -290,20 +322,51 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
           </Link>
         </div>
 
-        <nav aria-label="Primary" className="flex-1 space-y-1 p-2.5">
+        {canCreateDesign && (
+          <div className="px-2.5 pb-2 pt-1">
+            {sidebarCollapsed ? (
+              <Link
+                href="/dashboard"
+                aria-label="New design"
+                {...tip("Upload artwork and separate it into screens.", {
+                  title: "New design",
+                  side: "right",
+                })}
+                className="mx-auto flex h-11 w-11 items-center justify-center rounded-lg bg-accent-solid text-white shadow-sm hover:bg-accent-hover"
+              >
+                <PlusIcon className="h-4 w-4" />
+              </Link>
+            ) : (
+              <Link
+                href="/dashboard"
+                {...tip("Upload artwork and separate it into screens.", { side: "right" })}
+                className="flex min-h-[40px] items-center justify-center gap-2 rounded-lg bg-accent-solid px-3 text-sm font-medium text-white shadow-sm transition-colors hover:bg-accent-hover"
+              >
+                <PlusIcon className="h-4 w-4" />
+                New design
+              </Link>
+            )}
+          </div>
+        )}
+
+        <nav aria-label="Primary" className="flex-1 space-y-0.5 p-2.5">
           {primaryNavItems.map((item) => {
             const active = isNavActive(item.matchPrefix);
-            const linkEl = (
+            return (
               <Link
                 key={item.href}
                 href={item.href}
                 aria-current={active ? "page" : undefined}
                 aria-label={sidebarCollapsed ? item.label : undefined}
+                {...tip(item.hint, {
+                  title: sidebarCollapsed ? item.label : undefined,
+                  side: "right",
+                })}
                 className={cn(
-                  "flex min-h-[44px] items-center gap-2.5 rounded-md border-l-2 px-2.5 text-sm font-medium transition-colors",
+                  "flex min-h-[44px] items-center gap-2.5 rounded-lg px-2.5 text-sm font-medium transition-colors",
                   active
-                    ? "border-accent bg-accent-soft text-accent-text"
-                    : "border-transparent text-ink-secondary hover:bg-subtle hover:text-ink",
+                    ? "bg-surface text-ink shadow-panel ring-1 ring-border-subtle"
+                    : "text-ink-secondary hover:bg-subtle hover:text-ink",
                   sidebarCollapsed && "justify-center px-2"
                 )}
               >
@@ -311,34 +374,22 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                 {!sidebarCollapsed && <span className="ts-truncate">{item.label}</span>}
               </Link>
             );
-
-            if (sidebarCollapsed) {
-              return (
-                <Tooltip key={item.href} content={item.label} side="right">
-                  {linkEl}
-                </Tooltip>
-              );
-            }
-            return linkEl;
           })}
         </nav>
 
-        {!sidebarCollapsed && (
-          <div className="mx-2.5 mb-2.5 rounded-md border border-border-subtle bg-subtle/60 px-3 py-2.5 text-xs text-muted">
-            <p className="font-semibold text-ink-secondary">Prepress Studio</p>
-            <p className="mt-0.5 leading-snug">
-              Colour palettes, plate masks, revisions &amp; layered PSD exports.
-            </p>
-          </div>
-        )}
-
-        <div className="border-t border-border-subtle p-2">
+        <div className="p-2">
           <Button
             variant="ghost"
             size="sm"
             fullWidth
             aria-expanded={!sidebarCollapsed}
             aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            {...tip(
+              sidebarCollapsed
+                ? "Show the menu labels."
+                : "Shrink the menu to icons for more room to work.",
+              { title: sidebarCollapsed ? "Expand sidebar" : undefined, side: "right" }
+            )}
             onClick={() => setSidebarCollapsed((prev) => !prev)}
             className="min-h-[44px] justify-center text-muted"
           >
@@ -413,10 +464,10 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                     aria-current={active ? "page" : undefined}
                     onClick={() => setDrawerOpen(false)}
                     className={cn(
-                      "flex min-h-[44px] items-center gap-2.5 rounded-md border-l-2 px-3 text-sm font-medium",
+                      "flex min-h-[44px] items-center gap-2.5 rounded-lg px-3 text-sm font-medium",
                       active
-                        ? "border-accent bg-accent-soft text-accent-text"
-                        : "border-transparent text-ink-secondary hover:bg-subtle hover:text-ink"
+                        ? "bg-accent-soft text-accent-text"
+                        : "text-ink-secondary hover:bg-subtle hover:text-ink"
                     )}
                   >
                     {item.icon}
@@ -442,7 +493,12 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
 
       {/* Main viewport column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 border-b border-border bg-surface/95 backdrop-blur-sm">
+        <header
+          className={cn(
+            "sticky top-0 z-20 border-b border-border-subtle bg-canvas/85 backdrop-blur-md",
+            isWorkspacePage && "lg:hidden"
+          )}
+        >
           <div className="flex min-h-[3.5rem] items-center justify-between gap-3 px-4 py-1.5 sm:px-6">
             <div className="flex min-w-0 items-center gap-2.5">
               <Button
@@ -492,14 +548,10 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
                       </select>
                     </label>
                   ) : (
-                    <span className="ts-truncate max-w-[11rem] rounded-md border border-border-subtle bg-subtle px-2.5 py-1 text-xs font-medium text-ink sm:max-w-[18rem]">
+                    <span className="ts-truncate max-w-[11rem] text-sm font-medium text-ink-secondary sm:max-w-[18rem]">
                       {activeOrganization.organization_name}
                     </span>
                   )}
-
-                  <Badge variant="accent" className="hidden sm:inline-flex">
-                    {activeOrganization.role_name}
-                  </Badge>
                 </div>
               ) : (
                 <Badge variant="warning" dot>
@@ -538,9 +590,15 @@ export function AppShell({ children }: Readonly<{ children: ReactNode }>) {
           </div>
         </header>
 
-        <main id="main-content" className="mx-auto w-full max-w-6xl flex-1 px-4 py-5 sm:px-6">
-          {children}
-        </main>
+        {isWorkspacePage ? (
+          <main id="main-content" className="flex min-w-0 flex-1 flex-col">
+            {children}
+          </main>
+        ) : (
+          <main id="main-content" className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-8">
+            {children}
+          </main>
+        )}
       </div>
     </div>
   );

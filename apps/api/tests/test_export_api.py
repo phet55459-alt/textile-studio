@@ -9,6 +9,7 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from fastapi import BackgroundTasks, FastAPI
 from fastapi.testclient import TestClient
@@ -288,12 +289,15 @@ def test_phase11_preflight_dirty_draft_gate_export_zip_and_signed_download(
     assert no_pf.status_code == 409
     assert no_pf.json()["error"]["code"] == "PREFLIGHT_REQUIRED"
 
-    # 2. Unsupported TIFF format rejected cleanly
+    # 2. TIFF screens rejected cleanly when disabled by server configuration
+    tiff_off = Settings(**{**settings.model_dump(), "enable_tiff_export": False})
+    app.dependency_overrides[get_settings] = lambda: tiff_off
     tiff_bad = prepress.post(
         f"/api/v1/organizations/{org_a_id}/jobs/{job_id}/exports",
         json={"revision_id": rev_id, "export_format": "tiff_plates"},
         headers={"X-CSRF-Token": p_csrf},
     )
+    app.dependency_overrides[get_settings] = lambda: settings
     assert tiff_bad.status_code == 400
     assert tiff_bad.json()["error"]["code"] == "UNSUPPORTED_EXPORT_FORMAT"
 
@@ -438,8 +442,7 @@ def test_phase11_preflight_dirty_draft_gate_export_zip_and_signed_download(
     exp_uuid = uuid.UUID(exp_id)
     with sf() as s:
         exp_actions = [
-            e.action
-            for e in s.query(AuditEvent).filter(AuditEvent.entity_id == exp_uuid).all()
+            e.action for e in s.query(AuditEvent).filter(AuditEvent.entity_id == exp_uuid).all()
         ]
         assert AuditAction.EXPORT_CREATED in exp_actions
         assert AuditAction.EXPORT_DOWNLOADED in exp_actions
@@ -537,6 +540,82 @@ def test_phase11_export_queued_state_failure_and_non_destructive_retry(
         statuses = {e["id"]: e["status"] for e in job_exports}
         assert statuses[failed_exp_id] == "failed"
         assert statuses[retry_exp_id] == "succeeded"
+    finally:
+        app.dependency_overrides.pop(get_task_dispatcher, None)
+
+
+def test_identical_exports_share_one_run_and_a_lost_run_never_blocks(
+    export_env: tuple[
+        FastAPI,
+        sessionmaker[Session],
+        str,
+        dict[str, Organization],
+        Settings,
+        LocalStorageBackend,
+    ],
+) -> None:
+    """A double click renders once; an export whose worker vanished is failed, not reused."""
+    from datetime import timedelta
+
+    from app.db.base import utcnow
+    from app.models.processing import ProcessingRun
+    from app.models.quality import Export
+
+    app, sf, password, orgs, settings, _storage = export_env
+    org_a_id = str(orgs["a"].id)
+    prepress, p_csrf = _login(app, "prepress@alpha.test", password)
+    job_id, _sep_set_id, rev_id = _setup_separated_job(prepress, p_csrf, org_a_id, "Twice")
+    pf_id = prepress.post(
+        f"/api/v1/organizations/{org_a_id}/jobs/{job_id}/revisions/{rev_id}/preflight",
+        headers={"X-CSRF-Token": p_csrf},
+    ).json()["id"]
+    url = f"/api/v1/organizations/{org_a_id}/jobs/{job_id}/exports"
+    body = {"revision_id": rev_id, "export_format": "zip_bundle", "preflight_report_id": pf_id}
+
+    dispatcher = _QueuedDispatcher()
+    app.dependency_overrides[get_task_dispatcher] = lambda: dispatcher
+    try:
+        first = prepress.post(url, json=body, headers={"X-CSRF-Token": p_csrf})
+        again = prepress.post(url, json=body, headers={"X-CSRF-Token": p_csrf})
+        assert first.status_code == 202 and again.status_code == 202
+        assert again.json()["id"] == first.json()["id"]
+        assert len(dispatcher.queued) == 1
+        # Different settings are a different file: rendered on their own.
+        trapped = prepress.post(
+            url, json={**body, "trap_px": 1}, headers={"X-CSRF-Token": p_csrf}
+        )
+        assert trapped.json()["id"] != first.json()["id"]
+        assert len(dispatcher.queued) == 2
+
+        # The first export's worker is lost (no heartbeat for longer than the limit).
+        stale = utcnow() - timedelta(seconds=settings.export_stale_after_seconds + 5)
+        with sf() as s:
+            exp = s.get(Export, uuid.UUID(first.json()["id"]))
+            assert exp is not None and exp.processing_run_id is not None
+            run = s.get(ProcessingRun, exp.processing_run_id)
+            assert run is not None
+            run.updated_at = stale
+            s.commit()
+        dispatcher.queued.pop(0)  # it never runs
+        fresh = prepress.post(url, json=body, headers={"X-CSRF-Token": p_csrf})
+        assert fresh.status_code == 202
+        assert fresh.json()["id"] != first.json()["id"]
+        lost = prepress.get(f"/api/v1/organizations/{org_a_id}/exports/{first.json()['id']}")
+        assert lost.json()["status"] == "failed" and lost.json()["retryable"] is True
+
+        while dispatcher.queued:
+            dispatcher.drain_one()
+        done = prepress.get(f"/api/v1/organizations/{org_a_id}/exports/{fresh.json()['id']}")
+        assert done.json()["status"] == "succeeded"
+        assert done.json()["progress_percent"] == 100
+
+        # The export state carries what the UI needs to size every resolution up front.
+        state = prepress.get(url).json()
+        inputs = state["resolution_inputs"]
+        assert inputs["revision_id"] == rev_id
+        assert inputs["canvas_width"] > 0 and inputs["canvas_height"] > 0
+        assert inputs["assumed_source_dpi"] == 72.0
+        assert inputs["max_output_megapixels"] == settings.export_max_output_megapixels
     finally:
         app.dependency_overrides.pop(get_task_dispatcher, None)
 
@@ -687,7 +766,12 @@ def test_phase11_layered_psd_export_download_toggle_and_isolation(
         LocalStorageBackend,
     ],
 ) -> None:
-    from engines.separation import PSD_MIME_TYPE, decode_layered_psd_pixels
+    from engines.separation import (
+        PSD_MIME_TYPE,
+        decode_layered_psd_pixels,
+        decode_multichannel_psd_channels,
+        inspect_psd_bytes,
+    )
 
     app, _sf, password, orgs, base_settings, _storage = export_env
     org_a_id = str(orgs["a"].id)
@@ -744,12 +828,53 @@ def test_phase11_layered_psd_export_download_toggle_and_isolation(
     assert dl.headers["content-type"].startswith(PSD_MIME_TYPE)
     assert 'filename="flora_dress_rev4_layered.psd"' in dl.headers["content-disposition"]
 
-    summary, _layers, _comp = decode_layered_psd_pixels(dl.content)
+    summary, layers, _comp = decode_layered_psd_pixels(dl.content)
     assert (summary.width, summary.height) == (40, 20)
     assert summary.dpi_x == 300.0
-    # 3 plate layers + optional Reference Background (White)
+    # Print-ready by default: locked paper layer + 3 ink layers, and one spot channel per ink.
     assert summary.layer_count == 4
-    assert summary.layer_names[0] == "Reference Background (White)"
+    assert summary.layer_names[0] == "Paper (white)"
+    info = inspect_psd_bytes(dl.content)
+    assert info.color_mode == 3
+    assert info.spot_channel_count == 3
+    assert set(info.spot_channel_names) == set(summary.layer_names[1:])
+    assert set(info.spot_channel_kinds) == {2}
+    assert set(info.spot_channel_solidities) == {100}
+    # Spot channels are hard screens; the smooth-edged layers at 50 % are exactly them.
+    _s, spot_planes = decode_multichannel_psd_channels(dl.content)
+    spots = dict(spot_planes)
+    for name in summary.layer_names[1:]:
+        alpha = layers[name][:, :, 3]
+        assert bool(np.all((spots[name] == 0) | (spots[name] == 255)))
+        assert np.array_equal(alpha >= 128, spots[name] == 0)
+
+    # The legacy preview PSD (no spot channels) remains available on request.
+    legacy_req = prepress.post(
+        f"/api/v1/organizations/{org_a_id}/jobs/{job_id}/exports",
+        json={
+            "revision_id": rev_id,
+            "export_format": "psd_layered",
+            "include_png_plates": False,
+            "include_composite": False,
+            "include_psd_layered": True,
+            "psd_include_background": True,
+            "psd_spot_channels": False,
+            "include_json_manifest": False,
+            "include_csv_manifest": False,
+            "include_zip_bundle": False,
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert legacy_req.status_code == 202
+    legacy_id = legacy_req.json()["id"]
+    legacy_link = prepress.post(
+        f"/api/v1/organizations/{org_a_id}/exports/{legacy_id}/download-link",
+        headers={"X-CSRF-Token": csrf},
+    )
+    legacy = prepress.get(legacy_link.json()["download_url"]).content
+    legacy_summary, _l, _c = decode_layered_psd_pixels(legacy)
+    assert legacy_summary.layer_names[0] == "Reference Background (White)"
+    assert inspect_psd_bytes(legacy).spot_channel_count == 0
 
     # Viewer cannot create PSD exports; cross-tenant user cannot download PSDs
     viewer_forbidden = viewer.post(

@@ -99,6 +99,10 @@ def verify_signed_download_token(
     Verify an expiring export download token and return the authorized user_id if valid,
     or None if malformed, tampered, scope-mismatched, or expired.
     """
+    # Tokens are ASCII by construction; anything else is tampered (and would make the
+    # encoders and compare_digest below raise instead of rejecting it).
+    if not token.isascii():
+        return None
     parts = token.split(".")
     if len(parts) != 2:
         return None

@@ -8,7 +8,7 @@ import { ErrorState, SkeletonCard } from "@/components/feedback/states";
 import { DotGrid, ShinyText, SpotlightCard } from "@/components/react-bits";
 import { Button } from "@/components/ui/button";
 import { CardContent, CardFooter, CardHeader } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { Input, PasswordInput } from "@/components/ui/input";
 import { useAuth } from "@/features/auth/auth-context";
 import { ApiClientError, getAuthConfig, login } from "@/services/api-client";
 
@@ -125,11 +125,10 @@ function LoginFormContent() {
               onChange={(e) => setEmail(e.target.value)}
             />
 
-            <Input
+            <PasswordInput
               id="login-password"
               name="password"
               label="Password"
-              type="password"
               autoComplete="current-password"
               required
               value={password}

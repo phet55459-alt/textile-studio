@@ -1,12 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import DashboardPage from "@/app/dashboard/page";
-import JobDetailPage from "@/app/jobs/[jobId]/page";
 import ProjectDetailPage from "@/app/projects/[projectId]/page";
 import ProjectsPage from "@/app/projects/page";
 import { ToastProvider } from "@/components/ui/toast";
 import { AuthProvider } from "@/features/auth/auth-context";
+import { JobProTools } from "@/features/projects/job-pro-tools";
 import type { PermissionCode } from "@/types/api";
 
 const mockReplace = vi.fn();
@@ -118,7 +117,7 @@ const SAMPLE_ACTIVITY = [
   },
 ];
 
-describe("Phase 5 Projects, Jobs, Dashboard, and Activity", () => {
+describe("Phase 5 Collections (projects), jobs and Pro tools", () => {
   beforeEach(() => {
     mockReplace.mockReset();
     mockPush.mockReset();
@@ -127,76 +126,6 @@ describe("Phase 5 Projects, Jobs, Dashboard, and Activity", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  it("renders dashboard real counts, awaiting review queue, activity tab, and retry on error", async () => {
-    let failDashboardOnce = true;
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.endsWith("/api/v1/me")) {
-        return new Response(
-          JSON.stringify(
-            makeMe(["org:dashboard:view", "project:view", "project:create", "project:update"])
-          ),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
-      }
-      if (url.endsWith("/api/v1/organizations/org-1/dashboard")) {
-        if (failDashboardOnce) {
-          failDashboardOnce = false;
-          return new Response(
-            JSON.stringify({
-              error: { code: "SERVER_ERROR", message: "Database temporary timeout" },
-            }),
-            { status: 500, headers: { "Content-Type": "application/json" } }
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            counts: {
-              total_projects: 1,
-              active_projects: 1,
-              archived_projects: 0,
-              total_jobs: 1,
-              jobs_by_status: {
-                draft: 0,
-                processing: 0,
-                needs_review: 1,
-                approved: 0,
-                exported: 0,
-                archived: 0,
-              },
-            },
-            recent_projects: [SAMPLE_PROJECT],
-            recent_jobs: [SAMPLE_JOB],
-            awaiting_review_jobs: [SAMPLE_JOB],
-            recent_activity: SAMPLE_ACTIVITY,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
-      }
-      return new Response(JSON.stringify({}), { status: 404 });
-    });
-
-    render(
-      <ToastProvider>
-        <AuthProvider>
-          <DashboardPage />
-        </AuthProvider>
-      </ToastProvider>
-    );
-
-    expect(await screen.findByText("Database temporary timeout")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-
-    expect(await screen.findByText("Recent Production Jobs")).toBeInTheDocument();
-    expect(screen.getAllByText("Emerald Paisley Scarf 90x90").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("Awaiting Review")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("tab", { name: /Recent Activity/ }));
-    expect(await screen.findByText("Workspace Activity Log")).toBeInTheDocument();
-    expect(screen.getByText(/By Asha Mehta/)).toBeInTheDocument();
   });
 
   it("supports project search/filter/create/delete confirmation and hides mutating actions from Viewer", async () => {
@@ -262,7 +191,7 @@ describe("Phase 5 Projects, Jobs, Dashboard, and Activity", () => {
     expect(await screen.findByText("Spring Resort Silk Collection")).toBeInTheDocument();
 
     // Filter projects form submission
-    fireEvent.change(screen.getByLabelText("Search projects"), {
+    fireEvent.change(screen.getByLabelText("Search collections"), {
       target: { value: "scarf" },
     });
     fireEvent.change(screen.getByLabelText("Status"), { target: { value: "active" } });
@@ -275,7 +204,7 @@ describe("Phase 5 Projects, Jobs, Dashboard, and Activity", () => {
     });
 
     // Create project modal validates blank input then posts cleanly
-    fireEvent.click(screen.getByRole("button", { name: "New project" }));
+    fireEvent.click(screen.getByRole("button", { name: "New collection" }));
     fireEvent.click(screen.getByRole("button", { name: "Create project" }));
     expect(await screen.findByText("Enter a project name.")).toBeInTheDocument();
 
@@ -342,7 +271,7 @@ describe("Phase 5 Projects, Jobs, Dashboard, and Activity", () => {
     );
 
     expect(await screen.findByText("Spring Resort Silk Collection")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "New project" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New collection" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Delete/ })).not.toBeInTheDocument();
   });
 
@@ -430,7 +359,7 @@ describe("Phase 5 Projects, Jobs, Dashboard, and Activity", () => {
     expect(mockPush).toHaveBeenCalledWith("/jobs/job-2");
   });
 
-  it("loads job detail, transitions status with note, and keeps linked assets empty state clean", async () => {
+  it("Pro tools: loads job detail, transitions status with note, and keeps linked assets empty state clean", async () => {
     mockParams = { jobId: "job-1" };
     let currentStatus = "needs_review";
 
@@ -497,7 +426,7 @@ describe("Phase 5 Projects, Jobs, Dashboard, and Activity", () => {
     render(
       <ToastProvider>
         <AuthProvider>
-          <JobDetailPage />
+          <JobProTools />
         </AuthProvider>
       </ToastProvider>
     );

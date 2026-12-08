@@ -1,5 +1,14 @@
 import type { Config } from "tailwindcss";
 
+/**
+ * Theme colours live in CSS variables (light/dark/high-contrast themes swap them). Wrapping them
+ * in color-mix lets Tailwind's opacity modifiers work on them: `bg-surface/95` and friends would
+ * otherwise generate no CSS at all. Without a modifier the colour is unchanged (100%).
+ */
+function withAlpha(variable: string): string {
+  return `color-mix(in srgb, var(${variable}) calc(<alpha-value> * 100%), transparent)`;
+}
+
 const config: Config = {
   content: [
     "./app/**/*.{js,ts,jsx,tsx,mdx}",
@@ -9,42 +18,42 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        canvas: "var(--ts-bg-canvas)",
-        surface: "var(--ts-bg-surface)",
-        subtle: "var(--ts-bg-subtle)",
-        elevated: "var(--ts-bg-elevated)",
+        canvas: withAlpha("--ts-bg-canvas"),
+        surface: withAlpha("--ts-bg-surface"),
+        subtle: withAlpha("--ts-bg-subtle"),
+        elevated: withAlpha("--ts-bg-elevated"),
         ink: {
-          DEFAULT: "var(--ts-text-ink)",
-          secondary: "var(--ts-text-secondary)",
+          DEFAULT: withAlpha("--ts-text-ink"),
+          secondary: withAlpha("--ts-text-secondary"),
         },
-        muted: "var(--ts-text-muted)",
+        muted: withAlpha("--ts-text-muted"),
         accent: {
-          DEFAULT: "var(--ts-accent)",
-          solid: "var(--ts-accent-solid)",
-          hover: "var(--ts-accent-hover)",
-          text: "var(--ts-accent-text)",
-          soft: "var(--ts-accent-soft)",
-          border: "var(--ts-accent-border)",
+          DEFAULT: withAlpha("--ts-accent"),
+          solid: withAlpha("--ts-accent-solid"),
+          hover: withAlpha("--ts-accent-hover"),
+          text: withAlpha("--ts-accent-text"),
+          soft: withAlpha("--ts-accent-soft"),
+          border: withAlpha("--ts-accent-border"),
         },
         border: {
-          DEFAULT: "var(--ts-border)",
-          subtle: "var(--ts-border-subtle)",
-          strong: "var(--ts-border-strong)",
+          DEFAULT: withAlpha("--ts-border"),
+          subtle: withAlpha("--ts-border-subtle"),
+          strong: withAlpha("--ts-border-strong"),
         },
         status: {
-          successBg: "var(--ts-success-bg)",
-          successBorder: "var(--ts-success-border)",
-          successText: "var(--ts-success-text)",
-          warningBg: "var(--ts-warning-bg)",
-          warningBorder: "var(--ts-warning-border)",
-          warningText: "var(--ts-warning-text)",
-          dangerBg: "var(--ts-danger-bg)",
-          dangerBorder: "var(--ts-danger-border)",
-          dangerText: "var(--ts-danger-text)",
-          dangerSolid: "var(--ts-danger-solid)",
-          infoBg: "var(--ts-info-bg)",
-          infoBorder: "var(--ts-info-border)",
-          infoText: "var(--ts-info-text)",
+          successBg: withAlpha("--ts-success-bg"),
+          successBorder: withAlpha("--ts-success-border"),
+          successText: withAlpha("--ts-success-text"),
+          warningBg: withAlpha("--ts-warning-bg"),
+          warningBorder: withAlpha("--ts-warning-border"),
+          warningText: withAlpha("--ts-warning-text"),
+          dangerBg: withAlpha("--ts-danger-bg"),
+          dangerBorder: withAlpha("--ts-danger-border"),
+          dangerText: withAlpha("--ts-danger-text"),
+          dangerSolid: withAlpha("--ts-danger-solid"),
+          infoBg: withAlpha("--ts-info-bg"),
+          infoBorder: withAlpha("--ts-info-border"),
+          infoText: withAlpha("--ts-info-text"),
         },
       },
       fontFamily: {
@@ -66,6 +75,7 @@ const config: Config = {
         lg: "var(--ts-radius-lg)",
       },
       boxShadow: {
+        lift: "var(--ts-shadow-lift)",
         panel: "var(--ts-shadow-panel)",
         overlay: "var(--ts-shadow-overlay)",
       },

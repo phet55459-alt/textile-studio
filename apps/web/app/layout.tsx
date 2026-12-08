@@ -2,13 +2,14 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
 import { AppShell } from "@/components/app-shell";
+import { HintLayer } from "@/components/ui/hint-layer";
 import { ToastProvider } from "@/components/ui/toast";
 import { AuthProvider } from "@/features/auth/auth-context";
 
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Textile Studio — Artwork Preparation Workspace",
+  title: { default: "Textile Studio", template: "%s · Textile Studio" },
   description: "B2B textile artwork colour separation, inspection, preflight, and export studio.",
 };
 
@@ -26,6 +27,7 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
         <AuthProvider>
           <ToastProvider>
             <AppShell>{children}</AppShell>
+            <HintLayer />
           </ToastProvider>
         </AuthProvider>
       </body>

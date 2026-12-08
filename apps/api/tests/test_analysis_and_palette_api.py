@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import BackgroundTasks, FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy import select
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.config import Settings, get_settings
 from app.core.enums import AuditAction, AuthProvider, MembershipStatus, OrgRole
 from app.core.rate_limit import get_rate_limiter
@@ -18,12 +25,6 @@ from app.main import create_app
 from app.models import AuditEvent, Base, Organization, OrganizationMembership, ProcessingRun, User
 from app.services.storage.backend import LocalStorageBackend, PrivateStorageBackend
 from app.services.tasks.dispatcher import TaskDispatcher, get_task_dispatcher
-from fastapi import BackgroundTasks, FastAPI
-from fastapi.testclient import TestClient
-from PIL import Image
-from sqlalchemy import select
-from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.orm import Session, sessionmaker
 
 
 def _make_tricolor_png_bytes() -> bytes:

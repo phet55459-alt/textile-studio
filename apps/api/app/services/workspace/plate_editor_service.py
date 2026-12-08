@@ -59,7 +59,13 @@ from app.services.workspace.separation_service import (
 logger = logging.getLogger(__name__)
 
 
-def _assert_edit_operation_allowed(settings: Settings, operation_type: str) -> None:
+def _assert_edit_operation_allowed(
+    settings: Settings, operation_type: str, parameters: dict[str, Any] | None = None
+) -> None:
+    # Thicken / thin of one screen (`exclusive`) is a manual retouch that keeps the screens an
+    # exact partition, like the brush; only free-standing morphology stays gated.
+    if operation_type == "morphology" and bool((parameters or {}).get("exclusive")):
+        return
     if operation_type == "morphology" and not settings.enable_production_sensitive_plate_ops:
         raise ConflictError(
             code="PRODUCTION_SENSITIVE_OP_DISABLED",
@@ -726,7 +732,7 @@ def _remap_plate_parameters(
 ) -> dict[str, Any]:
     """Translate baseline plate UUIDs cleanly onto newly forked draft plate UUIDs."""
     mapped = dict(params)
-    for key in ("source_plate_id", "target_plate_id"):
+    for key in ("source_plate_id", "target_plate_id", "only_over_plate_id"):
         raw = mapped.get(key)
         if raw:
             try:
@@ -753,7 +759,7 @@ def apply_plate_edit(
     Automatically forks an immutable baseline or saved revision into an editable working draft
     on first edit without modifying original baseline assets (`SRS FR-EDIT-014`).
     """
-    _assert_edit_operation_allowed(settings, payload.operation_type)
+    _assert_edit_operation_allowed(settings, payload.operation_type, payload.parameters)
     created_keys: list[str] = []
 
     try:
@@ -792,16 +798,29 @@ def apply_plate_edit(
                 norm_hex, _, _, _ = parse_hex_to_rgb(str(params["new_colour_hex"]))
                 params["new_colour_hex"] = norm_hex
 
-        next_states, op_meta = apply_operation_to_plate_states(
-            states,
-            canvas_width=working_set.canvas_width,
-            canvas_height=working_set.canvas_height,
-            operation_type=payload.operation_type,
-            target_plate_id=str(target_plate_id) if target_plate_id is not None else None,
-            parameters=params,
-            max_brush_size_px=settings.edit_max_brush_size_px,
-            max_morph_radius_px=settings.edit_max_morph_radius_px,
-        )
+        try:
+            next_states, op_meta = apply_operation_to_plate_states(
+                states,
+                canvas_width=working_set.canvas_width,
+                canvas_height=working_set.canvas_height,
+                operation_type=payload.operation_type,
+                target_plate_id=str(target_plate_id) if target_plate_id is not None else None,
+                parameters=params,
+                max_brush_size_px=settings.edit_max_brush_size_px,
+                max_morph_radius_px=settings.edit_max_morph_radius_px,
+            )
+        except KeyError as exc:
+            # A required setting left out ("recolour_region" without "seed_x") is bad input.
+            raise SeparationEngineError(
+                code="INVALID_EDIT_PARAMETERS",
+                message=f"The edit is missing the setting {str(exc.args[0])[:40]!r}.",
+            ) from exc
+        except (TypeError, ValueError, OverflowError, IndexError) as exc:
+            # A parameter of the wrong type ("size": "big", "points": [["a", 1]]) is bad input.
+            raise SeparationEngineError(
+                code="INVALID_EDIT_PARAMETERS",
+                message="One of the edit settings has the wrong type or is out of range.",
+            ) from exc
 
         # Truncate any undone future redo tail cleanly when branching off a new edit
         db.execute(
@@ -833,7 +852,16 @@ def apply_plate_edit(
 
         need_snapshot = (next_seq % max(1, settings.edit_snapshot_interval) == 0) or (
             payload.operation_type
-            in ("merge_plates", "split_plate", "recolour_region", "morphology")
+            in (
+                "merge_plates",
+                "split_plate",
+                "recolour_region",
+                "morphology",
+                "cleanup",
+                "smooth",
+            )
+            or bool(params.get("exclusive"))
+            or payload.operation_type == "lasso"
         )
         snap_asset_id: uuid.UUID | None = None
         if need_snapshot:

@@ -87,20 +87,32 @@ class Settings(BaseSettings):
 
     # Phase 9 Separation Editor limits & feature gates (SRS FR-EDIT-001..015, TAD §8.3-8.4)
     enable_production_sensitive_plate_ops: bool = False
-    edit_max_brush_size_px: int = Field(default=128, ge=4, le=512)
+    # Working screens are up to 4x the upload, so brushes reach 256 px (64 source px at 4x).
+    edit_max_brush_size_px: int = Field(default=256, ge=4, le=512)
+    # Screens are separated at the artwork's resolution and rebuilt at up to 4x of it for
+    # previews, retouching and export, but never above this working size.
+    separation_max_working_megapixels: float = Field(default=12.0, ge=1.0, le=64.0)
     edit_max_morph_radius_px: int = Field(default=5, ge=1, le=20)
     edit_snapshot_interval: int = Field(default=5, ge=1, le=50)
 
     # Phase 10/11+ Preflight & Export settings (SRS FR-PF-005, FR-EXP-002/009/012, CONF-05)
     preflight_target_dpi: float | None = Field(default=None, ge=36.0, le=2400.0)
     preflight_strict_dpi_blocking: bool = False
-    enable_tiff_export: bool = False
+    preflight_screen_circumference_mm: float | None = Field(default=None, ge=300.0, le=2000.0)
+    preflight_check_repeat_seams: bool = False
+    enable_tiff_export: bool = True  # 1-bit engraving screens (rotary production)
+    # Production resolution of exported screens (dpi at the artwork's print size).
+    export_default_output_dpi: float = Field(default=300.0, ge=72.0, le=2540.0)
+    export_max_output_megapixels: float = Field(default=200.0, ge=1.0, le=2000.0)
     enable_psd_export: bool = True
     enable_psd_multichannel_export: bool = True
     export_download_ttl_seconds: int = Field(default=300, ge=30, le=3600)
 
     # Background task stall recovery ceiling (Phase 14 reliability)
     stale_task_timeout_seconds: int = Field(default=1800, ge=1, le=86400)
+    # Exports write a progress heartbeat every few seconds while they run: one silent for
+    # this long was lost (e.g. the server restarted) and is failed so it can be redone.
+    export_stale_after_seconds: int = Field(default=600, ge=60, le=86400)
 
     # Phase 15 Deployment, Proxy, Monitoring & Temp Cleanup settings
     trusted_hosts: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["*"])

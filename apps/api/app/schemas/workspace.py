@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
@@ -295,6 +295,9 @@ class UploadConfigRead(BaseModel):
     limits_provisional: bool = True
 
 
+JobProgress = Literal["new", "colours_confirmed", "screens_ready", "exported"]
+
+
 class JobSummaryRead(JobRead):
     """Production job enriched with project context, owner/assignee, and role transitions."""
 
@@ -304,6 +307,9 @@ class JobSummaryRead(JobRead):
     assigned_to: UserSummaryRead | None = None
     asset_count: int = 0
     allowed_next_statuses: list[JobStatus] = Field(default_factory=list)
+    # How far the design has got in the Studio, independent of the review status:
+    # new -> colours_confirmed -> screens_ready -> exported. None where not computed.
+    progress: JobProgress | None = None
 
 
 class JobDetailRead(JobSummaryRead):

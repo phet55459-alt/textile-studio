@@ -96,8 +96,8 @@ export function SeparationPanel({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [matchingRule, setMatchingRule] = useState<SeparationMatchingRule>("nearest_cielab");
-  const [maskRepresentation, setMaskRepresentation] = useState<MaskRepresentation>("grayscale");
-  const [minSpecklePx, setMinSpecklePx] = useState<number>(2);
+  const [maskRepresentation, setMaskRepresentation] = useState<MaskRepresentation>("binary");
+  const [minSpecklePx, setMinSpecklePx] = useState<number>(4);
   const [toleranceChoice, setToleranceChoice] = useState<string>("none");
   const [ignoreTransparent, setIgnoreTransparent] = useState<boolean>(true);
   const userTouchedRuleRef = useRef(false);
@@ -137,10 +137,9 @@ export function SeparationPanel({
       if (!userTouchedMaskRef.current) {
         if (data.active_separation_set) {
           setMaskRepresentation(data.active_separation_set.mask_representation);
-        } else if (data.confirmed_palette_analysis_mode === "exact") {
-          setMaskRepresentation("binary");
         } else {
-          setMaskRepresentation("grayscale");
+          // Rotary screens are engraved from 1-bit masks: binary is the production default.
+          setMaskRepresentation(data.config.supported_mask_representation ?? "binary");
         }
       }
       if (!userTouchedSpeckleRef.current) {
@@ -149,7 +148,7 @@ export function SeparationPanel({
         } else if (data.confirmed_palette_analysis_mode === "exact") {
           setMinSpecklePx(0);
         } else {
-          setMinSpecklePx(data.config.default_min_speckle_px ?? 2);
+          setMinSpecklePx(data.config.default_min_speckle_px ?? 4);
         }
       }
       if (data.active_separation_set) {
@@ -459,13 +458,17 @@ export function SeparationPanel({
                   userTouchedRuleRef.current = true;
                   setMatchingRule(nextRule);
                   if (!userTouchedMaskRef.current) {
-                    setMaskRepresentation(nextRule === "exact_rgb" ? "binary" : "grayscale");
+                    setMaskRepresentation(
+                      nextRule === "exact_rgb"
+                        ? "binary"
+                        : (sepState?.config.supported_mask_representation ?? "binary")
+                    );
                   }
                   if (!userTouchedSpeckleRef.current) {
                     setMinSpecklePx(
                       nextRule === "exact_rgb"
                         ? 0
-                        : (sepState?.config.default_min_speckle_px ?? 2)
+                        : (sepState?.config.default_min_speckle_px ?? 4)
                     );
                   }
                 }}
@@ -498,7 +501,7 @@ export function SeparationPanel({
 
             <div className="space-y-1">
               <label htmlFor={maskModeId} className="block text-xs font-medium text-ink">
-                Plate Edge & Tone Mode
+                Screen Output Mode
               </label>
               <select
                 id={maskModeId}
@@ -511,25 +514,25 @@ export function SeparationPanel({
                 }}
                 className="ts-select min-h-[44px] w-full rounded border border-border bg-surface px-2.5 text-xs text-ink"
               >
-                <option value="grayscale">
-                  Simulated Process / Soft Anti-Aliased (0–255 smooth sub-pixel edges)
-                </option>
                 <option value="binary">
-                  Solid Spot Ink (0 / 255 crisp solid edges)
+                  Rotary Screens — 1-bit solid (Recommended for engraving)
+                </option>
+                <option value="grayscale">
+                  Soft-Edge Preview — 0–255 anti-aliased (not for engraving)
                 </option>
               </select>
               <p id={maskModeDescId} className="text-[11px] text-muted">
                 {matchingRule === "exact_rgb"
                   ? "Exact RGB Match strictly outputs solid 0/255 indexed masks."
                   : maskRepresentation === "grayscale"
-                    ? "Recommended for complex florals & gradients — eliminates jagged binary steps."
-                    : "Best for flat indexed vector artwork or strict solid spot films."}
+                    ? "Overlapping soft masks for on-screen review or halftone workflows. Rotary screens need 1-bit output."
+                    : "Every pixel goes to exactly one screen. Anti-aliased edges, JPEG halos and scan noise are resolved, and hairlines and small dots are kept."}
               </p>
             </div>
 
             <div className="space-y-1">
               <label htmlFor={speckleCleanupId} className="block text-xs font-medium text-ink">
-                Speckle Cleanup
+                Minimum Engravable Feature
               </label>
               <select
                 id={speckleCleanupId}
@@ -539,24 +542,26 @@ export function SeparationPanel({
                 onChange={(e) => {
                   userTouchedSpeckleRef.current = true;
                   const parsed = Number.parseInt(e.target.value, 10);
-                  setMinSpecklePx(Number.isFinite(parsed) ? parsed : 2);
+                  setMinSpecklePx(Number.isFinite(parsed) ? parsed : 4);
                 }}
                 className="ts-select min-h-[44px] w-full rounded border border-border bg-surface px-2.5 text-xs text-ink"
               >
-                {(sepState?.config.supported_min_speckle_px ?? [0, 2, 4, 8]).map((pxOpt) => (
+                {(sepState?.config.supported_min_speckle_px ?? [0, 2, 4, 8, 16]).map((pxOpt) => (
                   <option key={pxOpt} value={String(pxOpt)}>
                     {pxOpt === 0
-                      ? "0 px (Off — Preserve every 1 px dot)"
+                      ? "0 px (Off — keep every pixel as separated)"
                       : pxOpt === 2
-                        ? "2 px (Light — Recommended, cleans 1–2 px noise)"
+                        ? "2 px (Fine — high-mesh screens)"
                         : pxOpt === 4
-                          ? "4 px (Standard — Cleans gradient speckles)"
-                          : `${pxOpt} px (Aggressive — Smooths halftone/print grain)`}
+                          ? "4 px (Standard — Recommended)"
+                          : pxOpt === 8
+                            ? "8 px (Coarse — low-mesh / high-DPI files)"
+                            : `${pxOpt} px (Very coarse — very high-DPI files)`}
                   </option>
                 ))}
               </select>
               <p id={speckleCleanupDescId} className="text-[11px] text-muted">
-                Absorbs low-contrast 1–2 px confetti into neighbors while preserving thin veins & contrast details.
+                Islands and pinholes smaller than this are merged into their surroundings. Accent dots and hairlines with clear colour evidence are kept.
               </p>
             </div>
           </div>

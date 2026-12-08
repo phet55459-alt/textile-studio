@@ -70,6 +70,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         ],
     )
 
+    _security_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        # Tenant data is private: never kept by shared caches or the back/forward cache.
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    }
+    if settings.cookie_secure:  # served over HTTPS
+        _security_headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
     @app.middleware("http")
     async def attach_request_id(
         request: Request,
@@ -80,6 +91,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         try:
             response = await call_next(request)
             response.headers["X-Request-ID"] = req_id
+            # Baseline hardening for every API response; a route's own value wins.
+            docs_page = request.url.path == "/docs"  # Swagger UI (development only)
+            for name, value in _security_headers.items():
+                if docs_page and name == "Content-Security-Policy":
+                    continue
+                response.headers.setdefault(name, value)
             return response
         finally:
             request_id_ctx.reset(token)

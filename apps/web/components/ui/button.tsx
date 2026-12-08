@@ -25,7 +25,8 @@ const SIZE_CLASSES: Record<ButtonSize, string> = {
   icon: "min-h-[44px] min-w-[44px] p-2 text-sm",
 };
 
-function buttonClassName({
+/** Button classes, for elements that must be a real link (e.g. a file download). */
+export function buttonClassName({
   variant = "outline",
   size = "md",
   fullWidth = false,

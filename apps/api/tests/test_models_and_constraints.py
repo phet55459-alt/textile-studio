@@ -1,5 +1,6 @@
 """Tests for ORM relationships, tenant isolation constraints, cascades, and dev seed safety."""
 
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -356,3 +357,22 @@ def test_development_seed_refuses_non_dev_and_is_idempotent(db_session: Session)
     users = db_session.scalars(select(User)).all()
     assert len(orgs) == 1
     assert len(users) == 5
+
+
+def test_timestamps_read_back_as_utc_aware_on_sqlite(db_session: Session) -> None:
+    """SQLite drops the zone, so naive values would serialise as browser-local times."""
+    org, user = _create_org_with_user(db_session, slug="tz-org", email="tz@example.com")
+    db_session.expire_all()
+    fresh = db_session.scalar(select(Organization).where(Organization.id == org.id))
+    assert fresh is not None
+    assert fresh.created_at.tzinfo is not None
+    assert fresh.created_at.utcoffset() == timedelta(0)
+    # A non-UTC aware value is stored as the same instant, not the same wall time.
+    ist = timezone(timedelta(hours=5, minutes=30))
+    fresh.created_at = datetime(2026, 12, 8, 19, 30, tzinfo=ist)
+    db_session.commit()
+    db_session.expire_all()
+    again = db_session.scalar(select(Organization).where(Organization.id == org.id))
+    assert again is not None
+    assert again.created_at == datetime(2026, 12, 8, 14, 0, tzinfo=UTC)
+    assert again.created_at.utcoffset() == timedelta(0)

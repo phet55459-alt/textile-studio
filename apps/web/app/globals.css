@@ -3,58 +3,59 @@
 @tailwind utilities;
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  /* Color palette — Industrial Prepress Dark Studio Workspace */
-  --ts-bg-canvas: #111827;
-  --ts-bg-surface: #1f2937;
-  --ts-bg-subtle: #273449;
-  --ts-bg-elevated: #273449;
+  /* Calm studio palette: near-neutral surfaces, one confident indigo accent. */
+  --ts-bg-canvas: #f6f6f8;
+  --ts-bg-surface: #ffffff;
+  --ts-bg-subtle: #f1f1f5;
+  --ts-bg-elevated: #ffffff;
 
-  --ts-text-ink: #f9fafb;
-  --ts-text-secondary: #d1d5db;
-  --ts-text-muted: #a1aab8;
+  --ts-text-ink: #17171f;
+  --ts-text-secondary: #3e3e4b;
+  --ts-text-muted: #696977;
 
-  --ts-accent: #3979d8;
-  --ts-accent-solid: #2b69c6;
-  --ts-accent-hover: #245aad;
-  --ts-accent-text: #7cb0ff;
-  --ts-accent-soft: rgb(57 121 216 / 0.16);
-  --ts-accent-border: rgb(57 121 216 / 0.45);
+  --ts-accent: #5b5bd6;
+  --ts-accent-solid: #5151cd;
+  --ts-accent-hover: #4545b5;
+  --ts-accent-text: #4040ad;
+  --ts-accent-soft: rgb(91 91 214 / 0.09);
+  --ts-accent-border: rgb(91 91 214 / 0.32);
 
-  --ts-border: #334155;
-  --ts-border-subtle: #2b384d;
-  --ts-border-strong: #475569;
+  --ts-border: #e3e3ea;
+  --ts-border-subtle: #ececf1;
+  --ts-border-strong: #cdcdd8;
 
-  /* Semantic status palette (paired with text/icons, WCAG AA contrast on dark surfaces) */
-  --ts-success-bg: rgb(16 185 129 / 0.14);
-  --ts-success-border: rgb(52 211 153 / 0.35);
-  --ts-success-text: #6ee7b7;
+  /* Semantic status palette (paired with text/icons, WCAG AA on light surfaces) */
+  --ts-success-bg: rgb(22 163 74 / 0.08);
+  --ts-success-border: rgb(22 163 74 / 0.28);
+  --ts-success-text: #157a3a;
 
-  --ts-warning-bg: rgb(245 158 11 / 0.14);
-  --ts-warning-border: rgb(251 191 36 / 0.35);
-  --ts-warning-text: #fcd34d;
+  --ts-warning-bg: rgb(217 119 6 / 0.09);
+  --ts-warning-border: rgb(217 119 6 / 0.32);
+  --ts-warning-text: #a14f06;
 
-  --ts-danger-bg: rgb(244 63 94 / 0.16);
-  --ts-danger-border: rgb(251 113 133 / 0.4);
-  --ts-danger-text: #fda4af;
+  --ts-danger-bg: rgb(225 29 72 / 0.07);
+  --ts-danger-border: rgb(225 29 72 / 0.28);
+  --ts-danger-text: #b4123a;
   --ts-danger-solid: #e11d48;
 
-  --ts-info-bg: rgb(57 121 216 / 0.16);
-  --ts-info-border: rgb(124 176 255 / 0.4);
-  --ts-info-text: #93c5fd;
+  --ts-info-bg: rgb(91 91 214 / 0.08);
+  --ts-info-border: rgb(91 91 214 / 0.3);
+  --ts-info-text: #4040ad;
 
   /* Spacing, radii & elevation tokens */
-  --ts-radius-sm: 0.25rem;
-  --ts-radius-md: 0.375rem;
-  --ts-radius-lg: 0.625rem;
-  --ts-shadow-panel:
-    0 1px 3px 0 rgb(2 6 23 / 0.45),
-    inset 0 1px 0 0 rgb(255 255 255 / 0.03);
+  --ts-radius-sm: 0.375rem;
+  --ts-radius-md: 0.5rem;
+  --ts-radius-lg: 0.875rem;
+  --ts-shadow-panel: 0 1px 2px 0 rgb(23 23 31 / 0.04);
   --ts-shadow-overlay:
-    0 18px 40px -10px rgb(2 6 23 / 0.72),
-    0 6px 16px -4px rgb(2 6 23 / 0.48);
-  --ts-sidebar-width: 15.25rem;
+    0 18px 44px -12px rgb(23 23 31 / 0.2),
+    0 4px 14px -4px rgb(23 23 31 / 0.08);
+  --ts-shadow-lift:
+    0 10px 30px -12px rgb(23 23 31 / 0.18),
+    0 2px 6px -2px rgb(23 23 31 / 0.06);
+  --ts-sidebar-width: 15rem;
   --ts-sidebar-collapsed-width: 4.25rem;
   --ts-topbar-height: 3.5rem;
 }
@@ -62,7 +63,7 @@
 @layer base {
   html,
   body {
-    color-scheme: dark;
+    color-scheme: light;
     background-color: var(--ts-bg-canvas);
     color: var(--ts-text-ink);
     -webkit-font-smoothing: antialiased;
@@ -74,6 +75,10 @@
     outline-offset: 2px;
   }
 
+  ::selection {
+    background-color: rgb(91 91 214 / 0.18);
+  }
+
   /* Prevent underlying document scroll chaining while modal dialogs are open */
   dialog:modal {
     overscroll-behavior: contain;
@@ -82,7 +87,8 @@
   dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
-    background-color: rgb(2 6 23 / 0.72);
+    background-color: rgb(23 23 31 / 0.32);
+    backdrop-filter: blur(2px);
   }
 }
 
@@ -204,6 +210,16 @@
   select.ts-select,
   select.ts-select::picker(select) {
     appearance: base-select;
+  }
+
+  /* The component draws its own chevron; the native picker icon would wrap under the value. */
+  select.ts-select {
+    display: flex;
+    align-items: center;
+  }
+
+  select.ts-select::picker-icon {
+    display: none;
   }
 
   select.ts-select::picker(select) {
@@ -433,4 +449,99 @@ input[type="range"].ts-range:focus-visible {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* ---------------------------------------------------------------------------------------
+   Studio: drop zone, design cards and the design workspace
+   --------------------------------------------------------------------------------------- */
+
+.ts-dropzone {
+  position: relative;
+  isolation: isolate;
+  border-radius: 1.25rem;
+  border: 1.5px dashed var(--ts-border-strong);
+  background:
+    radial-gradient(120% 80% at 50% 0%, rgb(91 91 214 / 0.07), transparent 60%),
+    var(--ts-bg-surface);
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    transform 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.ts-dropzone:hover {
+  border-color: var(--ts-accent-border);
+}
+
+.ts-dropzone[data-dragging="true"] {
+  border-color: var(--ts-accent);
+  border-style: solid;
+  background:
+    radial-gradient(120% 90% at 50% 0%, rgb(91 91 214 / 0.14), transparent 65%),
+    var(--ts-bg-surface);
+  box-shadow: 0 0 0 6px rgb(91 91 214 / 0.08);
+  transform: scale(1.005);
+}
+
+.ts-swatch-strip {
+  display: flex;
+  overflow: hidden;
+  border-radius: 999px;
+  block-size: 0.5rem;
+  background: var(--ts-bg-subtle);
+}
+
+.ts-design-card {
+  transition:
+    box-shadow 0.18s ease,
+    transform 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.ts-design-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--ts-shadow-lift);
+  border-color: var(--ts-border-strong);
+}
+
+.ts-stage {
+  background-color: #eeeef2;
+  background-image: radial-gradient(rgb(23 23 31 / 0.07) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+@keyframes ts-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ts-fade-up {
+  animation: ts-fade-up 0.32s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@keyframes ts-shimmer {
+  from {
+    background-position: -200% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}
+
+.ts-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--ts-bg-subtle) 0%,
+    #e6e6ee 40%,
+    var(--ts-bg-subtle) 80%
+  );
+  background-size: 200% 100%;
+  animation: ts-shimmer 1.6s linear infinite;
 }

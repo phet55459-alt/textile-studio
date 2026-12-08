@@ -520,10 +520,10 @@ def test_phase8_separation_cancellation_and_retry_recovery(sep_env: dict[str, An
         app.dependency_overrides.pop(get_task_dispatcher, None)
 
 
-def test_quantized_separation_defaults_grayscale_and_persists_speckle_cleanup(
+def test_quantized_separation_defaults_binary_screens_and_persists_speckle_cleanup(
     sep_env: dict[str, Any],
 ) -> None:
-    """Quantized runs default grayscale + 2px cleanup, expose config, and persist overrides."""
+    """Runs default to 1-bit rotary screens + 4px min feature, and persist overrides."""
     client: TestClient = sep_env["client"]
     org_id: str = sep_env["org1_id"]
 
@@ -571,9 +571,11 @@ def test_quantized_separation_defaults_grayscale_and_persists_speckle_cleanup(
     pre_state = client.get(f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations").json()
     assert pre_state["confirmed_palette_analysis_mode"] == "quantized"
     assert pre_state["config"]["supported_mask_representations"] == ["binary", "grayscale"]
-    assert pre_state["config"]["supported_min_speckle_px"] == [0, 2, 4, 8]
+    assert pre_state["config"]["supported_min_speckle_px"] == [0, 2, 4, 8, 16]
+    assert pre_state["config"]["default_min_speckle_px"] == 4
+    assert pre_state["config"]["supported_mask_representation"] == "binary"
 
-    # Omit mask_representation and min_speckle_px -> auto defaults grayscale + 2px
+    # Omit mask_representation and min_speckle_px -> 1-bit screens + 4px minimum feature
     r_auto = client.post(
         f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations",
         json={"palette_id": pal_id},
@@ -581,19 +583,19 @@ def test_quantized_separation_defaults_grayscale_and_persists_speckle_cleanup(
     assert r_auto.status_code == 202
     st_auto = client.get(f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations").json()
     sep_auto = st_auto["active_separation_set"]
-    assert sep_auto["mask_representation"] == "grayscale"
-    assert sep_auto["settings_json"]["min_speckle_px"] == 2
+    assert sep_auto["mask_representation"] == "binary"
+    assert sep_auto["settings_json"]["min_speckle_px"] == 4
 
-    # Explicit binary + 4px override persists cleanly
-    r_bin = client.post(
+    # Explicit grayscale (soft-edge preview) + 2px override persists cleanly
+    r_soft = client.post(
         f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations",
-        json={"palette_id": pal_id, "mask_representation": "binary", "min_speckle_px": 4},
+        json={"palette_id": pal_id, "mask_representation": "grayscale", "min_speckle_px": 2},
     )
-    assert r_bin.status_code == 202
-    st_bin = client.get(f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations").json()
-    sep_bin = st_bin["active_separation_set"]
-    assert sep_bin["mask_representation"] == "binary"
-    assert sep_bin["settings_json"]["min_speckle_px"] == 4
+    assert r_soft.status_code == 202
+    st_soft = client.get(f"/api/v1/organizations/{org_id}/jobs/{job_id}/separations").json()
+    sep_soft = st_soft["active_separation_set"]
+    assert sep_soft["mask_representation"] == "grayscale"
+    assert sep_soft["settings_json"]["min_speckle_px"] == 2
 
     # Out-of-bounds min_speckle_px returns 422 cleanly
     bad = client.post(

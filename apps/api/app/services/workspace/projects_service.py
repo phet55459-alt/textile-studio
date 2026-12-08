@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import ColumnElement, and_, case, exists, func, not_, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies.auth import TenantContext
@@ -17,13 +17,16 @@ from app.core.enums import (
     JobStatus,
     MembershipStatus,
     PermissionCode,
+    ProcessingStatus,
     ProjectStatus,
     RevisionStatus,
 )
 from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
 from app.models.audit import AuditEvent
 from app.models.identity import OrganizationMembership, User
-from app.models.processing import Revision
+from app.models.processing import Palette, Revision
+from app.models.quality import Export
+from app.models.separation import SeparationSet
 from app.models.workspace import ArtworkAsset, Job, Project
 from app.schemas.workspace import (
     ActivityEventRead,
@@ -33,6 +36,7 @@ from app.schemas.workspace import (
     DashboardSummaryResponse,
     JobCreateInProject,
     JobDetailRead,
+    JobProgress,
     JobSummaryRead,
     JobUpdateRequest,
     PaginatedJobsResponse,
@@ -325,6 +329,90 @@ def _serialize_project_summaries(
     return items
 
 
+def _progress_filter(organization_id: uuid.UUID, wanted: AbstractSet[str]) -> ColumnElement[bool]:
+    """SQL condition matching jobs whose Studio progress is one of `wanted`.
+
+    Uses the same precedence as `_load_progress_map`: exported, then screens ready, then
+    colours confirmed, else new.
+    """
+    is_exported = exists().where(
+        Export.organization_id == organization_id,
+        Export.job_id == Job.id,
+        Export.status == ProcessingStatus.SUCCEEDED,
+    )
+    is_separated = exists().where(
+        SeparationSet.organization_id == organization_id,
+        SeparationSet.job_id == Job.id,
+    )
+    is_confirmed = exists().where(
+        Palette.organization_id == organization_id,
+        Palette.job_id == Job.id,
+        Palette.is_confirmed.is_(True),
+    )
+    by_stage: dict[str, ColumnElement[bool]] = {
+        "exported": is_exported,
+        "screens_ready": and_(not_(is_exported), is_separated),
+        "colours_confirmed": and_(not_(is_exported), not_(is_separated), is_confirmed),
+        "new": and_(not_(is_exported), not_(is_separated), not_(is_confirmed)),
+    }
+    return or_(*(by_stage[stage] for stage in sorted(wanted) if stage in by_stage))
+
+
+def _load_progress_map(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    job_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, JobProgress]:
+    """Studio progress per job in three batched queries (no per-job lookups)."""
+    if not job_ids:
+        return {}
+    exported = set(
+        db.scalars(
+            select(Export.job_id)
+            .where(
+                Export.organization_id == organization_id,
+                Export.job_id.in_(job_ids),
+                Export.status == ProcessingStatus.SUCCEEDED,
+            )
+            .distinct()
+        )
+    )
+    separated = set(
+        db.scalars(
+            select(SeparationSet.job_id)
+            .where(
+                SeparationSet.organization_id == organization_id,
+                SeparationSet.job_id.in_(job_ids),
+            )
+            .distinct()
+        )
+    )
+    confirmed = set(
+        db.scalars(
+            select(Palette.job_id)
+            .where(
+                Palette.organization_id == organization_id,
+                Palette.job_id.in_(job_ids),
+                Palette.is_confirmed.is_(True),
+            )
+            .distinct()
+        )
+    )
+    return {
+        jid: (
+            "exported"
+            if jid in exported
+            else "screens_ready"
+            if jid in separated
+            else "colours_confirmed"
+            if jid in confirmed
+            else "new"
+        )
+        for jid in job_ids
+    }
+
+
 def _serialize_job_summaries(
     db: Session,
     *,
@@ -333,6 +421,11 @@ def _serialize_job_summaries(
     permissions: AbstractSet[PermissionCode],
 ) -> list[JobSummaryRead]:
     asset_counts = _load_asset_counts_map(
+        db,
+        organization_id=organization_id,
+        job_ids=[j.id for j in jobs],
+    )
+    progress = _load_progress_map(
         db,
         organization_id=organization_id,
         job_ids=[j.id for j in jobs],
@@ -359,6 +452,7 @@ def _serialize_job_summaries(
                 assigned_to=_user_summary(job.assigned_to),
                 asset_count=asset_counts.get(job.id, 0),
                 allowed_next_statuses=compute_allowed_next_statuses(job.status, permissions),
+                progress=progress.get(job.id, "new"),
                 created_at=job.created_at,
                 updated_at=job.updated_at,
             )
@@ -694,6 +788,7 @@ def list_jobs(
     project_id: uuid.UUID | None = None,
     q: str | None = None,
     status: JobStatus | None = None,
+    progress: AbstractSet[JobProgress] | None = None,
     sort: JobSortOption = JobSortOption.UPDATED_DESC,
     page: int = 1,
     page_size: int = 20,
@@ -705,6 +800,8 @@ def list_jobs(
         filters.append(Job.project_id == project_id)
     if status is not None:
         filters.append(Job.status == status)
+    if progress:
+        filters.append(_progress_filter(org_id, progress))
     if q and q.strip():
         term = f"%{q.strip()}%"
         filters.append(

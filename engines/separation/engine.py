@@ -36,11 +36,23 @@ from engines.palette.validator import (
     CompositeValidationReport,
     validate_composite_and_plates,
 )
+from engines.separation.resolution import (
+    DEFAULT_MAX_WORKING_MEGAPIXELS,
+    choose_processing_scale,
+    upscale_label_map,
+)
+from engines.separation.spot_separation import (
+    SpotSeparationParams,
+    detect_chroma_subsampling,
+    restore_subsampled_chroma,
+    separate_spot_colours,
+)
 
 SEPARATION_ALGORITHM_NAME = "deterministic_pixel_separation"
-SEPARATION_ALGORITHM_VERSION = "2.1.0"
+SEPARATION_ALGORITHM_VERSION = "3.0.0"
 DEFAULT_SOFT_ALPHA_NOISE_FLOOR = 8  # alpha <= 8 snapped cleanly to 0 when coverage conserved
 DEFAULT_NEAREST_MIN_SPECKLE_PX = 2
+DEFAULT_SPOT_MIN_FEATURE_PX = 4  # rotary spot core: smallest engravable island / pinhole (px)
 
 MatchingRule = Literal["exact_rgb", "nearest_cielab"]
 MaskRepresentationMode = Literal["binary", "grayscale"]
@@ -127,8 +139,15 @@ class SeparationEngineResult:
     composite_png_bytes: bytes
     composite_checksum_sha256: str
     ignore_border_background: bool = False
+    # Working screens are `processing_scale` x the uploaded artwork (source_width x height).
+    processing_scale: int = 1
+    source_width: int = 0
+    source_height: int = 0
     min_speckle_px: int = 0
     validation: CompositeValidationReport | None = None
+    # What the rotary spot core measured and applied to the artwork (None for other paths):
+    # noise_sigma, denoise_applied, jpeg_repair_applied, detail_recovery, smoothing.
+    input_report: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -319,9 +338,7 @@ def _reconstruct_composite_array_and_png(
         comp_rgba[:, :, 3] = np.clip(np.rint(comp_a_f * 255.0), 0, 255).astype(np.uint8)
         del comp_f, comp_a_f
 
-    vout = pyvips.Image.new_from_memory(
-        comp_rgba.data, canvas_width, canvas_height, 4, "uchar"
-    )
+    vout = pyvips.Image.new_from_memory(comp_rgba.data, canvas_width, canvas_height, 4, "uchar")
     png_bytes = bytes(vout.write_to_buffer(".png", compression=6))
     del vout
     return comp_rgba, png_bytes, hashlib.sha256(png_bytes).hexdigest()
@@ -372,9 +389,7 @@ def render_tinted_plate_preview_from_mask_png(
         rgba[active, 2] = int(rgb_b)
         rgba[active, 3] = mask_u8[active]
     del mask_u8, active
-    vout = pyvips.Image.new_from_memory(
-        rgba.data, canvas_width, canvas_height, 4, "uchar"
-    )
+    vout = pyvips.Image.new_from_memory(rgba.data, canvas_width, canvas_height, 4, "uchar")
     png_bytes = bytes(vout.write_to_buffer(".png", compression=6))
     del vout, rgba
     return png_bytes
@@ -689,9 +704,7 @@ def _solve_soft_alpha_weights_unique_colours(
                 wsum = np.maximum(va + vb + vc, np.float32(1e-6))
                 va, vb, vc = va / wsum, vb / wsum, vc / wsum
                 pred3 = (
-                    ca[v_rows] * va[:, None]
-                    + cb[v_rows] * vb[:, None]
-                    + cc[v_rows] * vc[:, None]
+                    ca[v_rows] * va[:, None] + cb[v_rows] * vb[:, None] + cc[v_rows] * vc[:, None]
                 )
                 de3 = _ciede2000_pairs(_srgb_f_to_lab(pred3), b_lab[v_rows])
                 improves = (
@@ -703,9 +716,7 @@ def _solve_soft_alpha_weights_unique_colours(
                     win = v_rows[improves]
                     best_de3[win] = de3[improves]
                     best_tri_idx[win] = np.stack([ia[win], ib[win], ic[win]], axis=1)
-                    best_tri_w[win] = np.stack(
-                        [va[improves], vb[improves], vc[improves]], axis=1
-                    )
+                    best_tri_w[win] = np.stack([va[improves], vb[improves], vc[improves]], axis=1)
                     use_3[win] = True
 
     use_single = (~use_3) & (
@@ -774,9 +785,7 @@ def _encode_top3_weights_to_alphas(
         if not np.any(pos_active):
             continue
         cum_next = cum + np.where(pos_active, wk, np.float32(0.0))
-        ratio = np.where(
-            pos_active, wk / np.maximum(cum_next, np.float32(1e-6)), np.float32(0.0)
-        )
+        ratio = np.where(pos_active, wk / np.maximum(cum_next, np.float32(1e-6)), np.float32(0.0))
         a_u8 = np.clip(np.rint(ratio * np.float32(255.0)), 1, 254).astype(np.uint8)
         drop_dust = pos_active & (a_u8 <= DEFAULT_SOFT_ALPHA_NOISE_FLOOR)
         if np.any(drop_dust):
@@ -1159,9 +1168,7 @@ def _refine_soft_alpha_spatial_guided(
 
     h, w = primary_map.shape
     sanitized = sanitize_transparent_rgb(guide_rgb, in_tol_mask)
-    ir, ig, ib, means, inv_cov, ksize = _guided_precompute_3ch(
-        sanitized, radius=2, eps=0.0012
-    )
+    ir, ig, ib, means, inv_cov, ksize = _guided_precompute_3ch(sanitized, radius=2, eps=0.0012)
     del sanitized
 
     out_idx = np.full_like(top_idx, -1)
@@ -1265,9 +1272,7 @@ def _compute_dominant_kept_neighbor(
         kept_flat_idx = np.flatnonzero(kept_mask.reshape(-1))
         if kept_flat_idx.size > 0:
             flat_lmap = dom_labels.reshape(-1)
-            idx_map = np.clip(
-                dt_labels.reshape(-1).astype(np.int64) - 1, 0, len(kept_flat_idx) - 1
-            )
+            idx_map = np.clip(dt_labels.reshape(-1).astype(np.int64) - 1, 0, len(kept_flat_idx) - 1)
             voronoi_nbr = flat_lmap[kept_flat_idx[idx_map]].reshape(h, w)
             best_nbr = np.where(has_nbr, best_nbr, voronoi_nbr)
     return best_nbr
@@ -1284,10 +1289,7 @@ _OFFSETS_3X3: tuple[tuple[int, int], ...] = (
     (1, 1),
 )
 _OFFSETS_5X5_RING: tuple[tuple[int, int], ...] = tuple(
-    (dy, dx)
-    for dy in range(-2, 3)
-    for dx in range(-2, 3)
-    if max(abs(dy), abs(dx)) == 2
+    (dy, dx) for dy in range(-2, 3) for dx in range(-2, 3) if max(abs(dy), abs(dx)) == 2
 )
 
 
@@ -1375,8 +1377,10 @@ def _pick_color_aware_kept_neighbors(
             best_oa = np.argmin(d2_a, axis=1)
             row_idx = np.arange(rows.size)
             min_d2_a = d2_a[row_idx, best_oa]
-            use_adj = need_bridge & np.any(valid_any, axis=1) & (
-                (out < 0) | (min_d2_a < best_kept_d2 * 0.45)
+            use_adj = (
+                need_bridge
+                & np.any(valid_any, axis=1)
+                & ((out < 0) | (min_d2_a < best_kept_d2 * 0.45))
             )
             out = np.where(use_adj, c_any_mat[row_idx, best_oa], out)
 
@@ -1566,16 +1570,12 @@ def _despeckle_soft_alpha_top3(
                         other_sum[can_drop][:, None], np.float32(1e-6)
                     )
                     d_rgb = np.sum(sw_f[safe_c_idx[can_drop]] * d_other_w[:, :, None], axis=1)
-                    de_drop[can_drop] = _ciede2000_pairs(
-                        src_lab[can_drop], _srgb_f_to_lab(d_rgb)
-                    )
+                    de_drop[can_drop] = _ciede2000_pairs(src_lab[can_drop], _srgb_f_to_lab(d_rgb))
 
                 de_sub = np.full(ys.size, np.float64(999.0), dtype=np.float64)
                 if np.any(can_sub):
                     s_w = np.where(is_slot_k[can_sub], np.float32(0.0), c_w[can_sub])
-                    s_other_rgb = np.sum(
-                        sw_f[safe_c_idx[can_sub]] * s_w[:, :, None], axis=1
-                    )
+                    s_other_rgb = np.sum(sw_f[safe_c_idx[can_sub]] * s_w[:, :, None], axis=1)
                     s_rgb = s_other_rgb + sw_f[nbr_k[can_sub]] * wk[can_sub][:, None]
                     de_sub[can_sub] = _ciede2000_pairs(src_lab[can_sub], _srgb_f_to_lab(s_rgb))
 
@@ -1680,14 +1680,10 @@ def _match_unique_colours(
       match with lowest-index tie-breaking (`sort_order`), masking > `tolerance_delta_e` to -1.
     """
     n_uniq = uniq_packed.shape[0]
-    if matching_rule == "exact_rgb" and (
-        tolerance_delta_e is None or tolerance_delta_e == 0.0
-    ):
+    if matching_rule == "exact_rgb" and (tolerance_delta_e is None or tolerance_delta_e == 0.0):
         exact_lut: dict[int, int] = {}
         for idx, entry in enumerate(ordered_entries):
-            packed_sw = (
-                (int(entry.rgb_r) << 16) | (int(entry.rgb_g) << 8) | int(entry.rgb_b)
-            )
+            packed_sw = (int(entry.rgb_r) << 16) | (int(entry.rgb_g) << 8) | int(entry.rgb_b)
             if packed_sw not in exact_lut:
                 exact_lut[packed_sw] = idx
         assign = np.full(n_uniq, -1, dtype=np.int32)
@@ -1948,6 +1944,48 @@ def _despeckle_binary_label_map(
     return cleaned
 
 
+def _rebuild_at_working_resolution(
+    label_map: NDArray[np.int32],
+    visible_mask: NDArray[np.bool_],
+    guide_rgb: NDArray[np.uint8],
+    ink_rgbs: list[tuple[int, int, int]],
+    eval_src_rgb: NDArray[np.uint8] | None,
+    out_w: int,
+    out_h: int,
+) -> tuple[NDArray[np.int32], NDArray[np.bool_], NDArray[np.uint8] | None]:
+    """
+    Rebuild a source-resolution screen map at `out_w` x `out_h` from the artwork's
+    anti-aliasing. Transparency follows the source mask (nearest), so no screen leaks into
+    transparent areas and every visible working pixel keeps a screen.
+    """
+    up = upscale_label_map(label_map, out_w, out_h, guide_rgb=guide_rgb, ink_rgbs=ink_rgbs)
+    labels_hi = up.astype(np.int32)
+    del up
+    if bool(visible_mask.all()):
+        vis_hi = np.ones((out_h, out_w), dtype=np.bool_)
+    else:
+        vis_hi = (
+            cv2.resize(
+                visible_mask.astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_NEAREST
+            )
+            > 0
+        )
+        labels_hi[~vis_hi] = -1
+        gap = vis_hi & (labels_hi < 0)
+        if np.any(gap):
+            near = cv2.resize(
+                label_map.astype(np.int32), (out_w, out_h), interpolation=cv2.INTER_NEAREST
+            )
+            labels_hi[gap] = near[gap]
+    src_hi: NDArray[np.uint8] | None = None
+    if eval_src_rgb is not None and out_w * out_h <= 16_000_000:
+        src_hi = np.asarray(
+            cv2.resize(eval_src_rgb, (out_w, out_h), interpolation=cv2.INTER_LINEAR),
+            dtype=np.uint8,
+        )
+    return labels_hi, vis_hi, src_hi
+
+
 def generate_separation_plates_from_file(
     file_path: Path,
     *,
@@ -1966,10 +2004,22 @@ def generate_separation_plates_from_file(
     region_provider: RegionGuidanceProvider | None = None,
     progress_callback: ProgressCallback | None = None,
     cancel_check: CancelCheckCallback | None = None,
+    denoise: Literal["auto", "off", "light", "medium", "strong"] = "auto",
+    jpeg_repair: Literal["auto", "on", "off"] = "auto",
+    smoothing: float = 1.0,
+    detail_recovery: bool = True,
+    processing_scale: int | Literal["auto"] = 1,
+    max_working_megapixels: float = DEFAULT_MAX_WORKING_MEGAPIXELS,
+    source_dpi: float | None = None,
+    target_dpi: float = 300.0,
 ) -> SeparationEngineResult:
     """
     Generate aligned binary or soft-alpha plate mask PNGs and a reconstructed RGBA composite PNG
     from immutable source artwork and validated palette entries (`SRS FR-SEP-001..011`).
+
+    With the rotary spot core, `processing_scale` (1-4 or "auto") rebuilds the screens at a
+    multiple of the artwork's pixel grid after separating at its native resolution, placing
+    every edge from the artwork's anti-aliasing (`engines.separation.resolution`).
 
     No trapping, white underbase, halftone screening, or RIP transformations are applied.
     """
@@ -2048,167 +2098,118 @@ def generate_separation_plates_from_file(
         else rgb
     )
     eval_src_rgb: NDArray[np.uint8] | None = (
-        sanitize_transparent_rgb(rgb, visible_mask)
-        if total_pixels <= 8_000_000
-        else None
+        sanitize_transparent_rgb(rgb, visible_mask) if total_pixels <= 8_000_000 else None
     )
     del alpha
 
-    effective_min_speckle_px = (
-        0
-        if matching_rule == "exact_rgb"
-        else (
-            int(min_speckle_px)
-            if min_speckle_px is not None
-            else (DEFAULT_NEAREST_MIN_SPECKLE_PX if edge_refine else 0)
-        )
-    )
-    region_labels: NDArray[np.int32] | None = None
-    if region_provider is not None and matching_rule == "nearest_cielab":
-        region_labels = region_provider.segment_regions(match_rgb, visible_mask)
-
-    vis_rgb = match_rgb[visible_mask]
-    packed = vis_rgb[:, 0].astype(np.uint32)
-    packed <<= 8
-    packed |= vis_rgb[:, 1]
-    packed <<= 8
-    packed |= vis_rgb[:, 2]
-    del vis_rgb
-    uniq_packed, inverse = np.unique(packed, return_inverse=True)
-    del packed
-
-    use_soft_alpha = (
-        mask_representation == "grayscale"
-        and matching_rule == "nearest_cielab"
-        and len(ordered_entries) > 1
-    )
     k_cnt = len(ordered_entries)
-    need_struct = (
+    chroma_sub = False
+    source_w, source_h = w, h
+    use_spot_core = (
         matching_rule == "nearest_cielab"
-        and k_cnt > 1
+        and mask_representation == "binary"
         and edge_refine
-        and h >= 12
-        and w >= 12
+        and k_cnt > 1
     )
-    local_range: NDArray[np.float32] | None = None
-    thin_stroke: NDArray[np.float32] | None = None
-    if need_struct:
-        local_range, thin_stroke = compute_fullres_structure_maps(match_rgb, visible_mask)
-
-    sorted_idx: NDArray[np.int32] | None = None
-    slot_alpha: NDArray[np.uint8] | None = None
-
-    if use_soft_alpha:
-        uniq_rgb = np.stack(
-            [
-                ((uniq_packed >> 16) & 0xFF).astype(np.uint8),
-                ((uniq_packed >> 8) & 0xFF).astype(np.uint8),
-                (uniq_packed & 0xFF).astype(np.uint8),
-            ],
-            axis=1,
+    if use_spot_core:
+        # Rotary-screen spot core: halo-free, speckle-free, hairline-preserving assignment of
+        # every visible pixel to exactly one screen (see engines/separation/spot_separation).
+        effective_min_speckle_px = (
+            int(min_speckle_px) if min_speckle_px is not None else DEFAULT_SPOT_MIN_FEATURE_PX
         )
-        sw_rgb = np.array(
-            [[e.rgb_r, e.rgb_g, e.rgb_b] for e in ordered_entries],
-            dtype=np.uint8,
+        _emit_progress(progress_callback, 32, "assigning_pixels_to_screens")
+        spot_params = SpotSeparationParams(
+            denoise=denoise if denoise in ("auto", "off", "light", "medium", "strong") else "auto",
+            min_feature_px=effective_min_speckle_px,
+            hard_min_feature_px=min(2, effective_min_speckle_px),
+            smoothing=float(min(3.0, max(0.0, smoothing))),
+            thin_recovery=bool(detail_recovery),
         )
-        uniq_lab = srgb_to_lab(uniq_rgb)
-        sw_lab = srgb_to_lab(sw_rgb)
-        u_idx3, u_w3, u_primary, _u_d0 = _solve_soft_alpha_weights_unique_colours(
-            uniq_rgb,
-            uniq_lab,
-            sw_rgb,
-            sw_lab,
-            tolerance_delta_e=tolerance_delta_e,
+        inks = [(e.rgb_r, e.rgb_g, e.rgb_b) for e in ordered_entries]
+        chroma_sub = (
+            True
+            if jpeg_repair == "on"
+            else False
+            if jpeg_repair == "off"
+            else detect_chroma_subsampling(file_path)
         )
-        del uniq_rgb, uniq_lab, uniq_packed
-
-        idx_dtype = np.int16 if k_cnt <= 32767 else np.int32
-        top_idx = np.full((h, w, 3), -1, dtype=idx_dtype)
-        top_w = np.zeros((h, w, 3), dtype=np.float32)
-        primary_map = np.full((h, w), -1, dtype=idx_dtype)
-
-        top_idx[visible_mask] = u_idx3[inverse].astype(idx_dtype, copy=False)
-        top_w[visible_mask] = u_w3[inverse]
-        primary_map[visible_mask] = u_primary[inverse].astype(idx_dtype, copy=False)
-        del u_idx3, u_w3, u_primary, inverse
-
-        in_tol_mask = visible_mask & (primary_map >= 0)
-        noise_floor_w = float(DEFAULT_SOFT_ALPHA_NOISE_FLOOR + 0.5) / 255.0
-
-        if edge_refine and h >= 12 and w >= 12:
-            assert thin_stroke is not None
-            _emit_progress(progress_callback, 32, "refining_soft_alpha_edges")
-            top_idx, top_w = _refine_soft_alpha_spatial_guided(
-                top_idx,
-                top_w,
-                primary_map=primary_map,
-                guide_rgb=match_rgb,
-                in_tol_mask=in_tol_mask,
-                thin_stroke=thin_stroke,
-                k_cnt=k_cnt,
-                noise_floor_w=noise_floor_w,
-                region_labels=region_labels if effective_min_speckle_px > 0 else None,
-                sw_lab=sw_lab,
-                tolerance_delta_e=tolerance_delta_e,
-            )
-
-        if effective_min_speckle_px > 0 and h >= 6 and w >= 6:
-            _emit_progress(progress_callback, 34, "cleaning_speckles")
-            top_idx, top_w = _despeckle_soft_alpha_top3(
-                top_idx,
-                top_w,
-                match_rgb=match_rgb,
-                in_tol_mask=in_tol_mask,
-                sw_rgb=sw_rgb,
-                sw_lab=sw_lab,
-                min_speckle_px=effective_min_speckle_px,
-                tolerance_delta_e=tolerance_delta_e,
-                noise_floor_w=noise_floor_w,
-                region_labels=region_labels,
-            )
-
-        sorted_idx, slot_alpha = _encode_top3_weights_to_alphas(
-            top_idx, top_w, in_tol_mask
+        spot = separate_spot_colours(
+            match_rgb,
+            visible_mask,
+            inks,
+            spot_params,
+            chroma_subsampled=chroma_sub,
+            progress=lambda f: _emit_progress(
+                progress_callback, 32 + int(f * 3), "assigning_pixels_to_screens"
+            ),
         )
-        dom_slot = np.argmax(top_w, axis=2)
-        dom_plate = np.take_along_axis(top_idx, dom_slot[:, :, None], axis=2)[:, :, 0]
-        label_map = np.where(in_tol_mask, dom_plate, np.int32(-1)).astype(np.int32)
-        del top_idx, top_w, primary_map, in_tol_mask, sw_rgb, sw_lab, dom_slot, dom_plate
+        label_map = spot.labels.astype(np.int32)
+        input_report: dict[str, object] | None = {
+            "noise_sigma": float(spot.noise_sigma),
+            "denoise_applied": str(spot.denoise_applied),
+            "jpeg_repair_applied": bool(chroma_sub),
+            "detail_recovery": bool(detail_recovery),
+            "smoothing": float(spot_params.smoothing),
+            "processing_scale": 1,
+            "source_width": int(w),
+            "source_height": int(h),
+        }
+        if tolerance_delta_e is not None:
+            ink_lab = srgb_to_lab(np.array(inks, dtype=np.uint8))
+            vis_y, vis_x = np.nonzero(label_map >= 0)
+            px_lab = srgb_to_lab(match_rgb[vis_y, vis_x])
+            d_ass = np.sqrt(((px_lab - ink_lab[label_map[vis_y, vis_x]]) ** 2).sum(axis=1))
+            far = d_ass > float(tolerance_delta_e)
+            label_map[vis_y[far], vis_x[far]] = -1
+        use_soft_alpha = False
+        sorted_idx: NDArray[np.int32] | None = None
+        slot_alpha: NDArray[np.uint8] | None = None
+        region_labels: NDArray[np.int32] | None = None
+        local_range: NDArray[np.float32] | None = None
+        thin_stroke: NDArray[np.float32] | None = None
     else:
-        uniq_assign = _match_unique_colours(
-            uniq_packed,
-            ordered_entries,
-            matching_rule=matching_rule,
-            tolerance_delta_e=tolerance_delta_e,
-        )
-
-        low_margin_u: NDArray[np.bool_] | None = None
-        sw_rgb_b: NDArray[np.uint8] | None = None
-        sw_lab_b: NDArray[np.float64] | None = None
-        will_refine_binary = (
-            edge_refine
-            and matching_rule == "nearest_cielab"
-            and k_cnt > 1
-            and h >= 12
-            and w >= 12
-        )
-        will_despeckle_binary = (
-            effective_min_speckle_px > 0
-            and matching_rule == "nearest_cielab"
-            and k_cnt > 1
-            and h >= 6
-            and w >= 6
-        )
-        if will_refine_binary or will_despeckle_binary:
-            sw_rgb_b = np.array(
-                [[e.rgb_r, e.rgb_g, e.rgb_b] for e in ordered_entries],
-                dtype=np.uint8,
+        input_report = None
+        effective_min_speckle_px = (
+            0
+            if matching_rule == "exact_rgb"
+            else (
+                int(min_speckle_px)
+                if min_speckle_px is not None
+                else (DEFAULT_NEAREST_MIN_SPECKLE_PX if edge_refine else 0)
             )
-            sw_lab_b = srgb_to_lab(sw_rgb_b)
+        )
+        region_labels = None
+        if region_provider is not None and matching_rule == "nearest_cielab":
+            region_labels = region_provider.segment_regions(match_rgb, visible_mask)
 
-        if will_refine_binary:
-            assert sw_lab_b is not None
-            u_rgb_m = np.stack(
+        vis_rgb = match_rgb[visible_mask]
+        packed = vis_rgb[:, 0].astype(np.uint32)
+        packed <<= 8
+        packed |= vis_rgb[:, 1]
+        packed <<= 8
+        packed |= vis_rgb[:, 2]
+        del vis_rgb
+        uniq_packed, inverse = np.unique(packed, return_inverse=True)
+        del packed
+
+        use_soft_alpha = (
+            mask_representation == "grayscale"
+            and matching_rule == "nearest_cielab"
+            and len(ordered_entries) > 1
+        )
+        need_struct = (
+            matching_rule == "nearest_cielab" and k_cnt > 1 and edge_refine and h >= 12 and w >= 12
+        )
+        local_range = None
+        thin_stroke = None
+        if need_struct:
+            local_range, thin_stroke = compute_fullres_structure_maps(match_rgb, visible_mask)
+
+        sorted_idx = None
+        slot_alpha = None
+
+        if use_soft_alpha:
+            uniq_rgb = np.stack(
                 [
                     ((uniq_packed >> 16) & 0xFF).astype(np.uint8),
                     ((uniq_packed >> 8) & 0xFF).astype(np.uint8),
@@ -2216,62 +2217,198 @@ def generate_separation_plates_from_file(
                 ],
                 axis=1,
             )
-            _, top2_de = fast_ciede2000_top_k(srgb_to_lab(u_rgb_m), sw_lab_b, top_k=2)
-            low_margin_u = (top2_de[:, 1] - top2_de[:, 0]) < 1.25
-            del u_rgb_m
-
-        del uniq_packed
-        need_int32 = will_refine_binary or will_despeckle_binary
-        label_dtype = (
-            np.int32
-            if need_int32
-            else (
-                np.int8
-                if k_cnt <= 127
-                else (np.int16 if k_cnt <= 32767 else np.int32)
+            sw_rgb = np.array(
+                [[e.rgb_r, e.rgb_g, e.rgb_b] for e in ordered_entries],
+                dtype=np.uint8,
             )
+            uniq_lab = srgb_to_lab(uniq_rgb)
+            sw_lab = srgb_to_lab(sw_rgb)
+            u_idx3, u_w3, u_primary, _u_d0 = _solve_soft_alpha_weights_unique_colours(
+                uniq_rgb,
+                uniq_lab,
+                sw_rgb,
+                sw_lab,
+                tolerance_delta_e=tolerance_delta_e,
+            )
+            del uniq_rgb, uniq_lab, uniq_packed
+
+            idx_dtype = np.int16 if k_cnt <= 32767 else np.int32
+            top_idx = np.full((h, w, 3), -1, dtype=idx_dtype)
+            top_w = np.zeros((h, w, 3), dtype=np.float32)
+            primary_map = np.full((h, w), -1, dtype=idx_dtype)
+
+            top_idx[visible_mask] = u_idx3[inverse].astype(idx_dtype, copy=False)
+            top_w[visible_mask] = u_w3[inverse]
+            primary_map[visible_mask] = u_primary[inverse].astype(idx_dtype, copy=False)
+            del u_idx3, u_w3, u_primary, inverse
+
+            in_tol_mask = visible_mask & (primary_map >= 0)
+            noise_floor_w = float(DEFAULT_SOFT_ALPHA_NOISE_FLOOR + 0.5) / 255.0
+
+            if edge_refine and h >= 12 and w >= 12:
+                assert thin_stroke is not None
+                _emit_progress(progress_callback, 32, "refining_soft_alpha_edges")
+                top_idx, top_w = _refine_soft_alpha_spatial_guided(
+                    top_idx,
+                    top_w,
+                    primary_map=primary_map,
+                    guide_rgb=match_rgb,
+                    in_tol_mask=in_tol_mask,
+                    thin_stroke=thin_stroke,
+                    k_cnt=k_cnt,
+                    noise_floor_w=noise_floor_w,
+                    region_labels=region_labels if effective_min_speckle_px > 0 else None,
+                    sw_lab=sw_lab,
+                    tolerance_delta_e=tolerance_delta_e,
+                )
+
+            if effective_min_speckle_px > 0 and h >= 6 and w >= 6:
+                _emit_progress(progress_callback, 34, "cleaning_speckles")
+                top_idx, top_w = _despeckle_soft_alpha_top3(
+                    top_idx,
+                    top_w,
+                    match_rgb=match_rgb,
+                    in_tol_mask=in_tol_mask,
+                    sw_rgb=sw_rgb,
+                    sw_lab=sw_lab,
+                    min_speckle_px=effective_min_speckle_px,
+                    tolerance_delta_e=tolerance_delta_e,
+                    noise_floor_w=noise_floor_w,
+                    region_labels=region_labels,
+                )
+
+            sorted_idx, slot_alpha = _encode_top3_weights_to_alphas(top_idx, top_w, in_tol_mask)
+            dom_slot = np.argmax(top_w, axis=2)
+            dom_plate = np.take_along_axis(top_idx, dom_slot[:, :, None], axis=2)[:, :, 0]
+            label_map = np.where(in_tol_mask, dom_plate, np.int32(-1)).astype(np.int32)
+            del top_idx, top_w, primary_map, in_tol_mask, sw_rgb, sw_lab, dom_slot, dom_plate
+        else:
+            uniq_assign = _match_unique_colours(
+                uniq_packed,
+                ordered_entries,
+                matching_rule=matching_rule,
+                tolerance_delta_e=tolerance_delta_e,
+            )
+
+            low_margin_u: NDArray[np.bool_] | None = None
+            sw_rgb_b: NDArray[np.uint8] | None = None
+            sw_lab_b: NDArray[np.float64] | None = None
+            will_refine_binary = (
+                edge_refine
+                and matching_rule == "nearest_cielab"
+                and k_cnt > 1
+                and h >= 12
+                and w >= 12
+            )
+            will_despeckle_binary = (
+                effective_min_speckle_px > 0
+                and matching_rule == "nearest_cielab"
+                and k_cnt > 1
+                and h >= 6
+                and w >= 6
+            )
+            if will_refine_binary or will_despeckle_binary:
+                sw_rgb_b = np.array(
+                    [[e.rgb_r, e.rgb_g, e.rgb_b] for e in ordered_entries],
+                    dtype=np.uint8,
+                )
+                sw_lab_b = srgb_to_lab(sw_rgb_b)
+
+            if will_refine_binary:
+                assert sw_lab_b is not None
+                u_rgb_m = np.stack(
+                    [
+                        ((uniq_packed >> 16) & 0xFF).astype(np.uint8),
+                        ((uniq_packed >> 8) & 0xFF).astype(np.uint8),
+                        (uniq_packed & 0xFF).astype(np.uint8),
+                    ],
+                    axis=1,
+                )
+                _, top2_de = fast_ciede2000_top_k(srgb_to_lab(u_rgb_m), sw_lab_b, top_k=2)
+                low_margin_u = (top2_de[:, 1] - top2_de[:, 0]) < 1.25
+                del u_rgb_m
+
+            del uniq_packed
+            need_int32 = will_refine_binary or will_despeckle_binary
+            label_dtype = (
+                np.int32
+                if need_int32
+                else (np.int8 if k_cnt <= 127 else (np.int16 if k_cnt <= 32767 else np.int32))
+            )
+            label_map = np.full((h, w), -1, dtype=label_dtype)
+            label_map[visible_mask] = uniq_assign[inverse].astype(label_dtype, copy=False)
+
+            low_margin_grid: NDArray[np.bool_] | None = None
+            if will_refine_binary and low_margin_u is not None:
+                low_margin_grid = np.zeros((h, w), dtype=np.bool_)
+                low_margin_grid[visible_mask] = low_margin_u[inverse]
+                del low_margin_u
+            del inverse, uniq_assign
+
+            if will_refine_binary:
+                assert sw_lab_b is not None and low_margin_grid is not None
+                label_map = _refine_binary_ambiguous_speckles(
+                    label_map,
+                    rgb=match_rgb,
+                    visible_mask=visible_mask,
+                    low_margin_mask=low_margin_grid,
+                    k_cnt=k_cnt,
+                    sw_lab=sw_lab_b,
+                    region_labels=region_labels,
+                    tolerance_delta_e=tolerance_delta_e,
+                    thin_stroke=thin_stroke,
+                    local_range=local_range,
+                )
+                del low_margin_grid
+
+            if will_despeckle_binary:
+                assert sw_rgb_b is not None and sw_lab_b is not None
+                _emit_progress(progress_callback, 34, "cleaning_speckles")
+                label_map = _despeckle_binary_label_map(
+                    label_map,
+                    rgb=match_rgb,
+                    visible_mask=visible_mask,
+                    sw_rgb=sw_rgb_b,
+                    sw_lab=sw_lab_b,
+                    min_speckle_px=effective_min_speckle_px,
+                    tolerance_delta_e=tolerance_delta_e,
+                    region_labels=region_labels,
+                )
+            del sw_rgb_b, sw_lab_b
+
+    scale = (
+        choose_processing_scale(
+            w,
+            h,
+            processing_scale,
+            max_working_megapixels=max_working_megapixels,
+            source_dpi=source_dpi,
+            target_dpi=target_dpi,
         )
-        label_map = np.full((h, w), -1, dtype=label_dtype)
-        label_map[visible_mask] = uniq_assign[inverse].astype(label_dtype, copy=False)
-
-        low_margin_grid: NDArray[np.bool_] | None = None
-        if will_refine_binary and low_margin_u is not None:
-            low_margin_grid = np.zeros((h, w), dtype=np.bool_)
-            low_margin_grid[visible_mask] = low_margin_u[inverse]
-            del low_margin_u
-        del inverse, uniq_assign
-
-        if will_refine_binary:
-            assert sw_lab_b is not None and low_margin_grid is not None
-            label_map = _refine_binary_ambiguous_speckles(
-                label_map,
-                rgb=match_rgb,
-                visible_mask=visible_mask,
-                low_margin_mask=low_margin_grid,
-                k_cnt=k_cnt,
-                sw_lab=sw_lab_b,
-                region_labels=region_labels,
-                tolerance_delta_e=tolerance_delta_e,
-                thin_stroke=thin_stroke,
-                local_range=local_range,
-            )
-            del low_margin_grid
-
-        if will_despeckle_binary:
-            assert sw_rgb_b is not None and sw_lab_b is not None
-            _emit_progress(progress_callback, 34, "cleaning_speckles")
-            label_map = _despeckle_binary_label_map(
-                label_map,
-                rgb=match_rgb,
-                visible_mask=visible_mask,
-                sw_rgb=sw_rgb_b,
-                sw_lab=sw_lab_b,
-                min_speckle_px=effective_min_speckle_px,
-                tolerance_delta_e=tolerance_delta_e,
-                region_labels=region_labels,
-            )
-        del sw_rgb_b, sw_lab_b
-
+        if use_spot_core
+        else 1
+    )
+    if scale > 1:
+        _check_cancelled(cancel_check)
+        _emit_progress(progress_callback, 34, "rebuilding_screens_at_print_resolution")
+        out_w, out_h = w * scale, h * scale
+        guide = restore_subsampled_chroma(match_rgb) if chroma_sub else match_rgb
+        label_map, visible_mask, eval_src_rgb = _rebuild_at_working_resolution(
+            label_map,
+            visible_mask,
+            guide,
+            [(e.rgb_r, e.rgb_g, e.rgb_b) for e in ordered_entries],
+            eval_src_rgb,
+            out_w,
+            out_h,
+        )
+        del guide
+        w, h = out_w, out_h
+        total_pixels = w * h
+        analyzed_pixels = int(np.count_nonzero(visible_mask))
+        transparent_pixels = total_pixels - analyzed_pixels
+        if input_report is not None:
+            input_report["processing_scale"] = int(scale)
     del match_rgb, rgb, region_labels, local_range, thin_stroke
     unassigned_pixels = int(np.count_nonzero(visible_mask & (label_map < 0)))
 
@@ -2348,9 +2485,7 @@ def generate_separation_plates_from_file(
             )
         )
         pct = 35 + int(((idx + 1) / max(1, total_plates)) * 45)
-        _emit_progress(
-            progress_callback, pct, f"encoding_plate_{idx + 1}_of_{total_plates}"
-        )
+        _emit_progress(progress_callback, pct, f"encoding_plate_{idx + 1}_of_{total_plates}")
 
     if sorted_idx is not None:
         del sorted_idx, slot_alpha
@@ -2363,9 +2498,7 @@ def generate_separation_plates_from_file(
         layers=comp_layers,
     )
     del comp_layers
-    resolved_mask_repr: MaskRepresentationMode = (
-        "grayscale" if use_soft_alpha else "binary"
-    )
+    resolved_mask_repr: MaskRepresentationMode = "grayscale" if use_soft_alpha else "binary"
     validation = validate_composite_and_plates(
         comp_rgba=comp_rgba_arr,
         visible_mask=visible_mask,
@@ -2411,4 +2544,8 @@ def generate_separation_plates_from_file(
         ignore_border_background=ignore_border_background,
         min_speckle_px=effective_min_speckle_px,
         validation=validation,
+        input_report=input_report,
+        processing_scale=int(scale),
+        source_width=int(source_w),
+        source_height=int(source_h),
     )
