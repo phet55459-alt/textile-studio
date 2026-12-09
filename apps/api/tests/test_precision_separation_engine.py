@@ -25,6 +25,7 @@ from engines.separation import (
     ORA_MIME_TYPE,
     PSD_MIME_TYPE,
     PsdLayerSpec,
+    SeparationEngineError,
     SeparationPaletteEntry,
     apply_brush_stroke_on_mask,
     build_layered_rgb_psd,
@@ -807,3 +808,71 @@ def test_contrast_guarded_despeckle_and_region_provider_invocation(tmp_path: Pat
     assert int(m_indigo[12, 12]) == 255
     # High-contrast 1px Gold micro-accent strictly protected!
     assert int(m_gold[24, 24]) == 255
+
+
+def test_soft_alpha_and_speckle_boundary_edge_cases(tmp_path: Path) -> None:
+    """Validate min_speckle_px bounds, <6x6 images, 1-colour, and all-out-of-tol fallbacks."""
+    tiny_p = tmp_path / "tiny_4x4.png"
+    tiny_arr = np.zeros((4, 4, 3), dtype=np.uint8)
+    tiny_arr[:, :2] = [24, 54, 111]
+    tiny_arr[:, 2:] = [184, 154, 88]
+    Image.fromarray(tiny_arr).save(tiny_p, format="PNG")
+
+    two_entries = [
+        SeparationPaletteEntry("e1", "c1", "Navy", "#18366F", 24, 54, 111, 0, True),
+        SeparationPaletteEntry("e2", "c2", "Gold", "#B89A58", 184, 154, 88, 1, True),
+    ]
+
+    for bad_speckle in (-1, 65, True):
+        with pytest.raises(SeparationEngineError) as bad_exc:
+            generate_separation_plates_from_file(
+                tiny_p,
+                entries=two_entries,
+                matching_rule="nearest_cielab",
+                mask_representation="grayscale",
+                min_speckle_px=bad_speckle,
+            )
+        assert bad_exc.value.code == "INVALID_SEPARATION_CONFIG"
+
+    # 4x4 image cleanly skips 6x6 despeckle / 12x12 guided refine without crashing
+    tiny_res = generate_separation_plates_from_file(
+        tiny_p,
+        entries=two_entries,
+        matching_rule="nearest_cielab",
+        mask_representation="grayscale",
+        min_speckle_px=4,
+    )
+    assert tiny_res.canvas_width == 4 and tiny_res.canvas_height == 4
+    assert tiny_res.mask_representation == "grayscale"
+
+    # Single-colour grayscale request executes safely without division/indexing issues
+    single_p = tmp_path / "single_16x16.png"
+    Image.fromarray(np.full((16, 16, 3), [24, 54, 111], dtype=np.uint8)).save(
+        single_p, format="PNG"
+    )
+    single_res = generate_separation_plates_from_file(
+        single_p,
+        entries=two_entries[:1],
+        matching_rule="nearest_cielab",
+        mask_representation="grayscale",
+        min_speckle_px=2,
+    )
+    assert len(single_res.plates) == 1
+    assert single_res.plates[0].pixel_count == 256
+
+    # All-out-of-tolerance strict matching cleanly outputs empty/zero-coverage plates
+    neon_p = tmp_path / "all_oot.png"
+    Image.fromarray(np.full((12, 12, 3), [0, 255, 0], dtype=np.uint8)).save(
+        neon_p, format="PNG"
+    )
+    oot_res = generate_separation_plates_from_file(
+        neon_p,
+        entries=two_entries,
+        matching_rule="nearest_cielab",
+        mask_representation="grayscale",
+        tolerance_delta_e=2.0,
+        min_speckle_px=2,
+    )
+    assert sum(p.pixel_count for p in oot_res.plates) == 0
+    assert oot_res.validation is not None
+    assert oot_res.validation.missing_opaque_pixels == 144

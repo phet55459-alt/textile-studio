@@ -862,3 +862,41 @@ def test_soft_alpha_png_plates_composite_and_calibrated_preflight() -> None:
     assert int(col_arr[0, 12, 3]) == 120
     # Composite preview uses bottom-to-top alpha-over blend at seam x=12 (~47% Navy over Gold)
     assert 60 <= int(comp_arr[0, 12, 0]) <= 150
+
+
+def test_multichannel_spot_psd_ignores_hidden_and_empty_plates_in_occlusion() -> None:
+    """Hidden or empty plates do not knock out visible plates beneath them in ColorMode=7 PSD."""
+    w, h = 8, 8
+    hidden_full = _make_mask_png(w, h, fill=True)
+    empty_visible = _make_mask_png(w, h, fill=False)
+    half_alpha = np.full((h, w), 128, dtype=np.uint8)
+    half_buf = io.BytesIO()
+    Image.fromarray(half_alpha).save(half_buf, format="PNG")
+    solid_full = _make_mask_png(w, h, fill=True)
+
+    psd_bytes = build_multichannel_spot_psd(
+        canvas_width=w,
+        canvas_height=h,
+        plates=[
+            PsdLayerSpec("Hidden Cover", 10, 10, 10, False, 0, hidden_full, "#0A0A0A"),
+            PsdLayerSpec("Empty Visible", 50, 50, 50, True, 1, empty_visible, "#323232"),
+            PsdLayerSpec("Top Half", 24, 54, 111, True, 2, half_buf.getvalue(), "#18366F"),
+            PsdLayerSpec("Base Solid", 184, 154, 88, True, 3, solid_full, "#B89A58"),
+        ],
+        dpi_x=300.0,
+        dpi_y=300.0,
+    )
+    summary = inspect_psd_bytes(psd_bytes)
+    assert summary.color_mode == 7
+    assert summary.channels == 4
+    _, decoded = decode_multichannel_psd_channels(psd_bytes)
+    assert len(decoded) == 4
+    # Hidden Cover must not knock out Top Half (~128 alpha -> ~127 ink byte in Spot channel)
+    top_alpha = 255 - int(decoded[2][1][0, 0])
+    assert 127 <= top_alpha <= 129
+    # Empty Visible carries 0 alpha -> Spot channel byte stays 255 (0% ink)
+    assert int(decoded[1][1][0, 0]) == 255
+    # Base Solid receives remaining ~50% coverage under Top Half, unaffected by Hidden/Empty plates
+    base_alpha = 255 - int(decoded[3][1][0, 0])
+    assert 126 <= base_alpha <= 129
+    assert top_alpha + base_alpha <= 256

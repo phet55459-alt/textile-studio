@@ -75,6 +75,59 @@ class CompositeValidationReport:
     mask_representation: str = "binary"
 
 
+def _estimate_recommended_target_count_from_lab(
+    u_lab: NDArray[np.float64],
+    counts: NDArray[np.int64],
+    de_vals: NDArray[np.float64],
+    *,
+    current_count: int,
+    max_target_colours: int = 16,
+) -> int | None:
+    """Compute recommended target plate count from precomputed CIEDE2000 pixel residuals."""
+    total_px = float(np.sum(counts))
+    if total_px <= 0.0:
+        return None
+
+    # Sort descending by residual magnitude to identify uncovered distinct clusters.
+    high_mask = de_vals >= 11.5
+    if not np.any(high_mask):
+        return None
+
+    hi_lab = u_lab[high_mask]
+    hi_counts = counts[high_mask]
+    hi_de = de_vals[high_mask]
+    order = np.argsort(-(hi_counts.astype(np.float64) * hi_de))
+    hi_lab = hi_lab[order]
+    hi_counts = hi_counts[order]
+    hi_de_sorted = hi_de[order]
+
+    min_share = 0.0020 * total_px
+    limit = min(len(hi_lab), 1500)
+    max_extra = max(0, min(max_target_colours, 16) - current_count)
+
+    eligible = (hi_counts[:limit].astype(np.float64) >= min_share) | (
+        hi_de_sorted[:limit] >= 18.0
+    )
+    rem = hi_lab[:limit][eligible]
+    extra_count = 0
+    while len(rem) > 0 and extra_count < max_extra:
+        center = rem[0:1]
+        extra_count += 1
+        if extra_count >= max_extra or len(rem) == 1:
+            break
+        d_rem = ciede2000_distance_matrix(rem[1:], center)[:, 0]
+        rem = rem[1:][d_rem >= 11.5]
+
+    if extra_count == 0:
+        # At least +2 if significant residual area failed 11.5 DE threshold
+        if float(hi_counts.sum()) / total_px >= 0.06:
+            return min(max_target_colours, current_count + 2)
+        return None
+
+    suggested = min(max_target_colours, current_count + max(2, extra_count))
+    return suggested if suggested > current_count else None
+
+
 def estimate_recommended_target_count(
     unique_rgb: NDArray[np.uint8],
     counts: NDArray[np.int64],
@@ -93,60 +146,14 @@ def estimate_recommended_target_count(
         return None
     u_lab = srgb_to_lab(unique_rgb)
     p_lab = srgb_to_lab(palette_rgb)
-    nearest_idx, _ = assign_pixels_ciede2000(u_lab, p_lab)
-
-    # Batch CIEDE2000 directly against assigned swatch for fast residual measurement.
-    import warnings
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        import colour
-
-        de_vals = np.asarray(
-            colour.delta_E(u_lab, p_lab[nearest_idx], method="CIE 2000"),
-            dtype=np.float64,
-        )
-
-    total_px = float(np.sum(counts))
-    if total_px <= 0.0:
-        return None
-
-    # Sort descending by residual magnitude to identify uncovered distinct clusters.
-    high_mask = de_vals >= 11.5
-    if not np.any(high_mask):
-        return None
-
-    hi_lab = u_lab[high_mask]
-    hi_counts = counts[high_mask]
-    hi_de = de_vals[high_mask]
-    order = np.argsort(-(hi_counts.astype(np.float64) * hi_de))
-    hi_lab = hi_lab[order]
-    hi_counts = hi_counts[order]
-
-    extra_centers: list[NDArray[np.float64]] = []
-    min_share = 0.0020 * total_px
-    limit = min(len(hi_lab), 1500)
-    max_extra = max(0, min(max_target_colours, 16) - current_count)
-    for i in range(limit):
-        if len(extra_centers) >= max_extra:
-            break
-        if float(hi_counts[i]) < min_share and float(hi_de[order[i]]) < 18.0:
-            continue
-        row = hi_lab[i : i + 1]
-        if extra_centers:
-            prev = np.vstack(extra_centers)
-            if float(np.min(ciede2000_distance_matrix(row, prev))) < 11.5:
-                continue
-        extra_centers.append(hi_lab[i])
-
-    if not extra_centers:
-        # At least +2 if significant residual area failed 11.5 DE threshold
-        if float(hi_counts.sum()) / total_px >= 0.06:
-            return min(max_target_colours, current_count + 2)
-        return None
-
-    suggested = min(max_target_colours, current_count + max(2, len(extra_centers)))
-    return suggested if suggested > current_count else None
+    _, de_vals = assign_pixels_ciede2000(u_lab, p_lab)
+    return _estimate_recommended_target_count_from_lab(
+        u_lab,
+        counts,
+        de_vals,
+        current_count=current_count,
+        max_target_colours=max_target_colours,
+    )
 
 
 def evaluate_palette_quality_summary(
@@ -172,18 +179,7 @@ def evaluate_palette_quality_summary(
 
     u_lab = srgb_to_lab(unique_rgb)
     p_lab = srgb_to_lab(palette_rgb)
-    nearest_idx, _ = assign_pixels_ciede2000(u_lab, p_lab)
-
-    import warnings
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        import colour
-
-        de_vals = np.asarray(
-            colour.delta_E(u_lab, p_lab[nearest_idx], method="CIE 2000"),
-            dtype=np.float64,
-        )
+    _, de_vals = assign_pixels_ciede2000(u_lab, p_lab)
 
     counts_f = counts.astype(np.float64)
     total = float(np.sum(counts_f)) or 1.0
@@ -219,10 +215,10 @@ def evaluate_palette_quality_summary(
 
     if within_tol < 90.0 or p95_de > 13.5 or (mean_de > 8.0 and max_de > 20.0):
         status = "warning"
-        recommended = estimate_recommended_target_count(
-            unique_rgb,
+        recommended = _estimate_recommended_target_count_from_lab(
+            u_lab,
             counts,
-            palette_rgb,
+            de_vals,
             current_count=len(palette_rgb),
             max_target_colours=min(max_target_colours, 16),
         )
