@@ -279,6 +279,9 @@ export interface UploadConfig {
   limits_provisional: boolean;
 }
 
+/** How far a design has got in the Studio flow (independent of the review status). */
+export type JobProgress = "new" | "colours_confirmed" | "screens_ready" | "exported";
+
 export interface JobSummary {
   id: string;
   organization_id: string;
@@ -298,6 +301,8 @@ export interface JobSummary {
   assigned_to: UserSummary | null;
   asset_count: number;
   allowed_next_statuses: JobStatus[];
+  /** Studio progress; null on endpoints that don't compute it. */
+  progress?: JobProgress | null;
   created_at: string;
   updated_at: string;
 }
@@ -582,6 +587,8 @@ export interface SeparationConfig {
   limits_provisional: boolean;
   max_brush_size_px?: number;
   max_morph_radius_px?: number;
+  supported_processing_scales?: ("auto" | 1 | 2 | 3 | 4)[];
+  max_working_megapixels?: number;
   enable_production_sensitive_ops?: boolean;
   snapshot_interval?: number;
 }
@@ -689,7 +696,10 @@ export type EditOperationType =
   | "rename_plate"
   | "update_swatch"
   | "visibility_change"
-  | "morphology";
+  | "morphology"
+  | "lasso"
+  | "cleanup"
+  | "smooth";
 
 export interface EditOperationItem {
   id: string;
@@ -756,7 +766,10 @@ export interface PlateEditApplyPayload {
     | "split_plate"
     | "rename_plate"
     | "update_swatch"
-    | "morphology";
+    | "morphology"
+    | "lasso"
+    | "cleanup"
+    | "smooth";
   parameters: Record<string, unknown>;
 }
 
@@ -866,6 +879,20 @@ export interface JobExportState {
   preflight_reports: PreflightReportItem[];
   capabilities: ExportFormatCapabilityItem[];
   exports: ExportRecordItem[];
+  resolution_inputs?: ExportResolutionInputs | null;
+}
+
+/** What decides an export's pixel size (see `features/studio/export-resolution.ts`). */
+export interface ExportResolutionInputs {
+  revision_id: string;
+  canvas_width: number;
+  canvas_height: number;
+  source_pixel_scale: number;
+  embedded_dpi_x: number | null;
+  embedded_dpi_y: number | null;
+  assumed_source_dpi: number;
+  max_output_megapixels: number;
+  default_output_dpi: number;
 }
 
 export interface CreateExportPayload {
@@ -878,9 +905,20 @@ export interface CreateExportPayload {
   include_composite?: boolean;
   include_psd_layered?: boolean;
   psd_include_background?: boolean;
+  /** Layered PSD also carries one named spot channel per ink (print-ready). */
+  psd_spot_channels?: boolean;
   include_psd_multichannel?: boolean;
   psd_spot_solidity?: number;
   psd_spot_channel_mode?: "multichannel" | "rgb_plus_spot";
+  /** PSD layers get smooth (anti-aliased) edges for viewing; spot channels stay exact. */
+  psd_soft_layer_edges?: boolean;
+  include_tiff_screens?: boolean;
+  tiff_compression?: "group4" | "lzw" | "none";
+  tiff_polarity?: "ink_black" | "ink_white";
+  trap_px?: number;
+  output_dpi?: number | null;
+  native_resolution?: boolean;
+  source_dpi_override?: number | null;
   include_json_manifest?: boolean;
   include_csv_manifest?: boolean;
   include_zip_bundle?: boolean;

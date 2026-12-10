@@ -408,7 +408,7 @@ describe("Phase 8 SeparationPanel Workflow", () => {
     expect(screen.queryByRole("button", { name: "Hide Deep Indigo" })).not.toBeInTheDocument();
   });
 
-  it("defaults quantized mode to soft anti-aliased grayscale with 2px speckle cleanup and persists custom choices", async () => {
+  it("defaults to 1-bit rotary screens with a 4px minimum feature and persists custom choices", async () => {
     const postedBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -423,10 +423,10 @@ describe("Phase 8 SeparationPanel Workflow", () => {
                 default_alpha_threshold: 128,
                 max_image_pixels: 100000000,
                 max_image_dimension_px: 20000,
-                supported_mask_representation: "grayscale",
+                supported_mask_representation: "binary",
                 supported_mask_representations: ["binary", "grayscale"],
-                supported_min_speckle_px: [0, 2, 4, 8],
-                default_min_speckle_px: 2,
+                supported_min_speckle_px: [0, 2, 4, 8, 16],
+                default_min_speckle_px: 4,
                 limits_provisional: true,
               },
             })
@@ -478,16 +478,18 @@ describe("Phase 8 SeparationPanel Workflow", () => {
     );
 
     const edgeSelect = (await screen.findByLabelText(
-      "Plate Edge & Tone Mode"
+      "Screen Output Mode"
     )) as HTMLSelectElement;
-    const speckleSelect = screen.getByLabelText("Speckle Cleanup") as HTMLSelectElement;
+    const speckleSelect = screen.getByLabelText("Minimum Engravable Feature") as HTMLSelectElement;
     const ruleSelect = screen.getByLabelText("Pixel-to-Palette Matching Rule") as HTMLSelectElement;
-    expect(edgeSelect.value).toBe("grayscale");
-    expect(speckleSelect.value).toBe("2");
+    expect(edgeSelect.value).toBe("binary");
+    expect(speckleSelect.value).toBe("4");
     expect(edgeSelect.getAttribute("aria-describedby")).toBeTruthy();
     expect(speckleSelect.getAttribute("aria-describedby")).toBeTruthy();
 
-    fireEvent.change(speckleSelect, { target: { value: "4" } });
+    // Operator opts into soft-edge preview masks with fine cleanup
+    fireEvent.change(edgeSelect, { target: { value: "grayscale" } });
+    fireEvent.change(speckleSelect, { target: { value: "2" } });
     fireEvent.click(screen.getByRole("button", { name: "Generate Separation Plates" }));
 
     await waitFor(() => {
@@ -496,7 +498,7 @@ describe("Phase 8 SeparationPanel Workflow", () => {
     expect(postedBodies[0]).toMatchObject({
       matching_rule: "nearest_cielab",
       mask_representation: "grayscale",
-      min_speckle_px: 4,
+      min_speckle_px: 2,
     });
 
     // Switching to exact_rgb locks and normalizes UI + submitted values to binary & 0 px

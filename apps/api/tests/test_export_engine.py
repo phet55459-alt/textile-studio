@@ -171,8 +171,11 @@ def test_export_capabilities_and_validated_zip_bundle_with_manifests() -> None:
     assert caps["zip_bundle"].enabled is True
     assert caps["json_manifest"].enabled is True
     assert caps["csv_manifest"].enabled is True
-    assert caps["tiff_plates"].enabled is False
+    assert caps["tiff_plates"].enabled is True  # 1-bit engraving screens
     assert caps["psd_layered"].enabled is True
+    tiff_off = {c.format_key: c for c in get_export_format_capabilities(enable_tiff_export=False)}
+    assert tiff_off["tiff_plates"].enabled is False
+    assert tiff_off["tiff_plates"].disabled_reason
     assert caps["psd_multichannel"].enabled is True
 
     mc_disabled = {
@@ -309,6 +312,7 @@ def test_export_rejects_disabled_tiff_and_omits_dpi_when_unspecified() -> None:
             ExportPlateInput("p2", "Gold", "#B89A58", 184, 154, 88, 16, 16, 0, 0, True, 1, m2),
         ],
         export_format="tiff_plates",
+        enable_tiff_export=False,
     )
 
     with pytest.raises(SeparationEngineError) as exc_info:

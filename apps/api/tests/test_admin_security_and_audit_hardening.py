@@ -7,6 +7,13 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from pydantic import SecretStr
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.config import Settings, get_settings
 from app.core.enums import (
     AuditAction,
@@ -30,12 +37,6 @@ from app.models import (
 )
 from app.services.audit import record_audit_event
 from app.services.storage.backend import LocalStorageBackend, SupabaseS3StorageBackend
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from PIL import Image
-from pydantic import SecretStr
-from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
 
 
 def _make_png_bytes() -> bytes:

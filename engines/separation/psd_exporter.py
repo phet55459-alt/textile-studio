@@ -11,13 +11,15 @@ from __future__ import annotations
 import io
 import struct
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 from xml.sax.saxutils import escape as _xml_escape
 
+import cv2
 import numpy as np
 import pyvips  # type: ignore[import-untyped]
+from PIL import Image
 
 from engines.separation.engine import (
     SeparationEngineError,
@@ -151,6 +153,86 @@ def packbits_decode_bytes(data: bytes, expected_len: int) -> bytes:
     return bytes(out)
 
 
+def _packbits_rows_consumed(
+    buf: np.ndarray, starts: np.ndarray, ends: np.ndarray, width: int
+) -> np.ndarray:
+    """
+    Walk every PackBits row of a channel at once (NumPy, one packet per row per step) with
+    exactly the rules of `packbits_decode_bytes`: each row must decode to `width` bytes and
+    never read past its own end. Returns where each row's packets stopped.
+    """
+    pos = starts.copy()
+    out = np.zeros(starts.shape[0], dtype=np.int64)
+    active = np.flatnonzero((pos < ends) & (out < width))
+    while active.size:
+        p = pos[active]
+        hdr = buf[p].astype(np.int64)
+        lit = hdr >= 0
+        noop = hdr == -128
+        count = np.where(lit, hdr + 1, np.where(noop, 0, 1 - hdr))
+        nxt = p + np.where(lit, 1 + count, np.where(noop, 1, 2))
+        if bool(np.any(nxt > ends[active])):
+            raise ValueError("Truncated PackBits run.")
+        pos[active] = nxt
+        out[active] += count
+        active = active[(nxt < ends[active]) & (out[active] < width)]
+    if bool(np.any(out != width)):
+        bad = int(np.flatnonzero(out != width)[0])
+        raise ValueError(
+            f"Decoded PackBits scanline length {int(out[bad])} does not match expected {width}."
+        )
+    return pos
+
+
+def decode_packbits_plane(
+    data: bytes, start: int, row_lens: Sequence[int], *, height: int, width: int
+) -> np.ndarray:
+    """
+    Strictly decode `height` PackBits scanlines stored back to back from `data[start:]`.
+
+    Every row is checked on its own (see `_packbits_rows_consumed`); the pixels are then
+    decoded in one pass by Pillow's C PackBits decoder: the same bytes as decoding row by
+    row, about a hundred times faster on print-size files.
+    """
+    if len(row_lens) != height:
+        raise ValueError("PackBits row count does not match the plane height.")
+    if height == 0 or width == 0:
+        return np.zeros((height, width), dtype=np.uint8)
+    lens = np.asarray(row_lens, dtype=np.int64)
+    total = int(lens.sum())
+    if start < 0 or start + total > len(data):
+        raise ValueError("Truncated PackBits scanline.")
+    starts = np.concatenate(([0], np.cumsum(lens)[:-1])).astype(np.int64)
+    ends = starts + lens
+    buf = np.frombuffer(data, dtype=np.int8, count=total, offset=start)
+    stops = _packbits_rows_consumed(buf, starts, ends, width)
+    if bool(np.all(stops == ends)):
+        packed = data[start : start + total]
+    else:  # bytes after a full row are ignored, as the row-by-row decoder does
+        packed = b"".join(
+            data[start + int(a) : start + int(b)] for a, b in zip(starts, stops, strict=True)
+        )
+    plane = Image.frombytes("L", (width, height), packed, "packbits", "L")
+    return np.array(plane, dtype=np.uint8)
+
+
+def validate_packbits_plane(
+    data: bytes, start: int, row_lens: Sequence[int], *, height: int, width: int
+) -> None:
+    """Check `height` PackBits scanlines like `decode_packbits_plane`, without decoding."""
+    if len(row_lens) != height:
+        raise ValueError("PackBits row count does not match the plane height.")
+    if height == 0 or width == 0:
+        return
+    lens = np.asarray(row_lens, dtype=np.int64)
+    total = int(lens.sum())
+    if start < 0 or start + total > len(data):
+        raise ValueError("Truncated PackBits scanline.")
+    starts = np.concatenate(([0], np.cumsum(lens)[:-1])).astype(np.int64)
+    buf = np.frombuffer(data, dtype=np.int8, count=total, offset=start)
+    _packbits_rows_consumed(buf, starts, starts + lens, width)
+
+
 def _encode_constant_packbits_row(value: int, width: int) -> bytes:
     """Fast PackBits encoder for an all-constant scanline of `width` bytes."""
     if width <= 0:
@@ -178,58 +260,18 @@ def _encode_packbits_from_mask_row(mask_row: np.ndarray, *, true_val: int) -> by
     true_byte = true_val & 0xFF
     if true_byte == 0:
         return _encode_constant_packbits_row(0, width)
-
-    first = bool(mask_row[0])
-    if bool(np.all(mask_row == first)):
-        return _encode_constant_packbits_row(true_byte if first else 0, width)
-
-    # Extract contiguous runs in C-speed via NumPy XOR boundaries
-    diffs = np.flatnonzero(mask_row[1:] != mask_row[:-1]) + 1
-    boundaries = np.empty(len(diffs) + 2, dtype=np.int64)
-    boundaries[0] = 0
-    boundaries[1:-1] = diffs
-    boundaries[-1] = width
-
-    out = bytearray()
-    lit_buf = bytearray()
-
-    def _flush_literals() -> None:
-        nonlocal lit_buf
-        pos = 0
-        lit_total = len(lit_buf)
-        while pos < lit_total:
-            chunk = min(128, lit_total - pos)
-            out.append(chunk - 1)
-            out.extend(lit_buf[pos : pos + chunk])
-            pos += chunk
-        lit_buf.clear()
-
-    cur_state = first
-    for idx in range(len(boundaries) - 1):
-        run_len = int(boundaries[idx + 1] - boundaries[idx])
-        val = true_byte if cur_state else 0
-        if run_len >= 3 or (run_len == 2 and not lit_buf):
-            _flush_literals()
-            rem = run_len
-            while rem > 0:
-                chunk = min(128, rem)
-                if chunk == 1:
-                    lit_buf.append(val)
-                else:
-                    out.append((257 - chunk) & 0xFF)
-                    out.append(val)
-                rem -= chunk
-        else:
-            for _ in range(run_len):
-                lit_buf.append(val)
-        cur_state = not cur_state
-
-    _flush_literals()
-    return bytes(out)
+    return _encode_packbits_scanline_uint8(
+        np.where(mask_row, np.uint8(true_byte), np.uint8(0)).astype(np.uint8, copy=False)
+    )
 
 
 def _encode_packbits_scanline_uint8(row: np.ndarray) -> bytes:
-    """Fast NumPy-assisted PackBits encoder for an arbitrary 1D uint8 scanline."""
+    """
+    Fast NumPy-assisted PackBits encoder for an arbitrary 1D uint8 scanline.
+
+    Runs of 3+ bytes (or 2 with no literal pending) become repeat packets; everything else is
+    copied as literal spans straight from the row, never byte by byte.
+    """
     width = int(row.shape[0])
     if width == 0:
         return b""
@@ -238,45 +280,41 @@ def _encode_packbits_scanline_uint8(row: np.ndarray) -> bytes:
         return _encode_constant_packbits_row(first_val, width)
 
     diffs = np.flatnonzero(row[1:] != row[:-1]) + 1
-    boundaries = np.empty(len(diffs) + 2, dtype=np.int64)
-    boundaries[0] = 0
-    boundaries[1:-1] = diffs
-    boundaries[-1] = width
+    starts = np.concatenate((np.zeros(1, dtype=np.int64), diffs)).tolist()
+    ends = np.concatenate((diffs, np.full(1, width, dtype=np.int64))).tolist()
+    data = np.ascontiguousarray(row, dtype=np.uint8).tobytes()
 
     out = bytearray()
-    lit_buf = bytearray()
-
-    def _flush_literals() -> None:
-        pos = 0
-        total = len(lit_buf)
-        while pos < total:
-            chunk = min(128, total - pos)
-            out.append(chunk - 1)
-            out.extend(lit_buf[pos : pos + chunk])
-            pos += chunk
-        lit_buf.clear()
-
-    for idx in range(len(boundaries) - 1):
-        start = int(boundaries[idx])
-        end = int(boundaries[idx + 1])
+    lit_start = 0
+    lit_len = 0
+    for start, end in zip(starts, ends, strict=True):
         run_len = end - start
-        val = int(row[start])
-        if run_len >= 3 or (run_len == 2 and not lit_buf):
-            _flush_literals()
-            rem = run_len
-            while rem > 0:
-                chunk = min(128, rem)
-                if chunk == 1:
-                    lit_buf.append(val)
-                else:
-                    out.append((257 - chunk) & 0xFF)
-                    out.append(val)
-                rem -= chunk
+        if run_len >= 3 or (run_len == 2 and lit_len == 0):
+            while lit_len > 0:
+                chunk = min(128, lit_len)
+                out.append(chunk - 1)
+                out += data[lit_start : lit_start + chunk]
+                lit_start += chunk
+                lit_len -= chunk
+            val = data[start]
+            full, rest = divmod(run_len, 128)
+            if full:
+                out += bytes((129, val)) * full
+            if rest >= 2:
+                out.append(257 - rest)
+                out.append(val)
+            elif rest == 1:
+                lit_start, lit_len = end - 1, 1
         else:
-            for _ in range(run_len):
-                lit_buf.append(val)
-
-    _flush_literals()
+            if lit_len == 0:
+                lit_start = start
+            lit_len += run_len
+    while lit_len > 0:
+        chunk = min(128, lit_len)
+        out.append(chunk - 1)
+        out += data[lit_start : lit_start + chunk]
+        lit_start += chunk
+        lit_len -= chunk
     return bytes(out)
 
 
@@ -355,11 +393,7 @@ def _encode_layer_channels_packbits(
 
 def _pack_image_resource_block(resource_id: int, payload: bytes) -> bytes:
     """Wrap an `8BIM` Image Resource block with empty Pascal name and even-byte padding."""
-    block = (
-        PSD_RESOURCE_SIG
-        + struct.pack(">HBB I", resource_id, 0, 0, len(payload))
-        + payload
-    )
+    block = PSD_RESOURCE_SIG + struct.pack(">HBB I", resource_id, 0, 0, len(payload)) + payload
     if len(block) % 2:
         block += b"\x00"
     return block
@@ -671,6 +705,653 @@ def build_layered_rgb_psd(
     return final_buf.getvalue()
 
 
+PRINT_PSD_PAPER_LAYER_NAME = "Paper (white)"
+PRINT_PSD_SPOT_SOLIDITY = 100
+# `lspf` protection flags (Photoshop 6+): bit 0 transparency, bit 1 pixels, bit 2 position.
+_LSPF_LOCK_POSITION = 0x04
+_LSPF_LOCK_ALL = 0x07
+# Smooth layer edges: scale (output pixels) of the smoothed outline the anti-aliasing is
+# drawn from. 1.5 px at 300 dpi is 0.13 mm, below what a rotary screen can resolve.
+PRINT_PSD_EDGE_SIGMA = 1.5
+# Inside a screen, only pixels the smoothed outline really cuts are softened: real corners,
+# small dots and thin lines (whose blurred value stays below this) keep full ink.
+_EDGE_INSIDE_MIN_BLUR = 0.45
+# Tiles (output pixels) the soft edges are worked out in; all-ink or all-bare tiles are skipped.
+_EDGE_TILE = 128
+# Gradient direction -> 8-neighbour step: |component| above cos(67.5 deg) moves one pixel.
+_EDGE_STEP_GAIN = 1.0 / (2.0 * 0.38268343)
+# Fine detail keeps hard edges: a screen's inside is softened only where the feature is at
+# least ~7 px wide (local distance to background >= 3.5), and its soft edge never reaches
+# into a gap narrower than ~5 px (local distance to the ink < 2.5).
+_EDGE_MIN_FEATURE_HALF_WIDTH = 3.5
+_EDGE_MIN_GAP_HALF_WIDTH = 2.5
+_WIN5 = np.ones((5, 5), dtype=np.uint8)
+_WIN7 = np.ones((7, 7), dtype=np.uint8)
+
+
+class _SoftMaskFoundError(Exception):
+    """Internal signal: a plate carries soft alpha, so the print PSD needs a partition."""
+
+
+@dataclass(frozen=True)
+class _LayerTints:
+    """Screen pixels whose layer colour is blended toward the ink beneath (canvas coords)."""
+
+    ys: np.ndarray
+    xs: np.ndarray
+    rgb: np.ndarray  # (k, 3) uint8
+
+
+_NO_TINTS = _LayerTints(
+    ys=np.zeros(0, dtype=np.int64),
+    xs=np.zeros(0, dtype=np.int64),
+    rgb=np.zeros((0, 3), dtype=np.uint8),
+)
+
+
+def _neighbour(m: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """`out[y, x] = m[y + dy, x + dx]`, False beyond the array."""
+    h, w = m.shape
+    out = np.zeros_like(m)
+    ys, ye = max(0, -dy), min(h, h - dy)
+    xs, xe = max(0, -dx), min(w, w - dx)
+    out[ys:ye, xs:xe] = m[ys + dy : ye + dy, xs + dx : xe + dx]
+    return out
+
+
+def _near_outline_corners(m: np.ndarray) -> np.ndarray:
+    """Within 2 px of a pixel of `m` that has background on two adjacent sides."""
+    o = ~m
+    corners = (
+        m
+        & (_neighbour(o, -1, 0) | _neighbour(o, 1, 0))
+        & (_neighbour(o, 0, -1) | _neighbour(o, 0, 1))
+    )
+    return cv2.dilate(corners.astype(np.uint8), _WIN5).astype(bool)
+
+
+def _local_half_width(m: np.ndarray) -> np.ndarray:
+    """Largest distance to the background within 3 px: about half the local feature width."""
+    dist = cv2.distanceTransform(m.astype(np.uint8), cv2.DIST_L2, 5)
+    return cv2.dilate(dist, _WIN7)
+
+
+def _soft_layer_alpha(
+    mask: np.ndarray,
+    *,
+    rank: int,
+    owner_rank: np.ndarray,
+    rank_rgb: np.ndarray,
+    sigma: float = PRINT_PSD_EDGE_SIGMA,
+) -> tuple[np.ndarray, _LayerTints]:
+    """
+    Anti-aliased layer alpha for one screen that still thresholds to exactly that screen.
+
+    The screen's staircase outline is smoothed (Gaussian of `sigma` px) and each pixel gets
+    its coverage by the smooth outline, under one rule: ``alpha >= 128`` exactly on the
+    screen and ``alpha <= 127`` everywhere else, so "50 % of the layer" is the screen itself.
+
+    - Outside the screen, where this layer lies above everything covering the pixel, the
+      coverage (capped below 50 %) is drawn over the ink or paper beneath.
+    - Inside, where the smooth outline cuts a pixel this layer tops, the share of the
+      neighbour across the edge is shown: paper by lowering alpha (never under 128), a lower
+      ink by blending the layer colour toward it (alpha stays 255). A neighbour above draws
+      its own soft edge here.
+    - Only staircase steps are softened: the inside next to a notch of the outline, the
+      outside next to a step's corner. Straight edges on the pixel grid and real corners stay
+      hard; so do the insides of dots and lines under ~7 px wide, and gaps under ~5 px wide
+      are never filled, so fine detail is never washed out.
+    """
+    h, w = mask.shape
+    alpha = np.zeros((h, w), dtype=np.uint8)
+    rows = np.flatnonzero(mask.any(axis=1))
+    if rows.size == 0:
+        return alpha, _NO_TINTS
+    cols = np.flatnonzero(mask.any(axis=0))
+    # Context every window keeps around the tile it decides: the blur and gradient (radius 7
+    # at sigma 1.5), the outline-corner test (3) and the half-width test (3 + 3.5) all see
+    # the same pixels they would on the whole canvas, so tiling never changes a value.
+    pad = int(np.ceil(4.0 * sigma)) + 2
+    x0, x1 = max(0, int(cols[0]) - pad), min(w, int(cols[-1]) + 1 + pad)
+    r0, r1 = max(0, int(rows[0]) - pad), min(h, int(rows[-1]) + 1 + pad)
+    rgb_self = rank_rgb[rank].astype(np.float32)
+    tint_ys: list[np.ndarray] = []
+    tint_xs: list[np.ndarray] = []
+    tint_rgb: list[np.ndarray] = []
+    tile = _EDGE_TILE
+    for ty0 in range(r0, r1, tile):
+        ty1 = min(r1, ty0 + tile)
+        h0, h1 = max(0, ty0 - pad), min(h, ty1 + pad)
+        for tx0 in range(x0, x1, tile):
+            tx1 = min(x1, tx0 + tile)
+            w0, w1 = max(x0, tx0 - pad), min(x1, tx1 + pad)
+            m = mask[h0:h1, w0:w1]
+            # A window that is all ink or all bare has no outline to soften: its tile is
+            # exactly the screen (alpha 255 / 0). Most of a print-size canvas is like that.
+            if not m.any():
+                continue
+            if m.all():
+                alpha[ty0:ty1, tx0:tx1] = 255
+                continue
+            a, tint = _soft_alpha_window(
+                m,
+                owner_rank[h0:h1, w0:w1],
+                rank=rank,
+                rgb_self=rgb_self,
+                rank_rgb=rank_rgb,
+                sigma=sigma,
+                core=(ty0 - h0, ty1 - h0, tx0 - w0, tx1 - w0),
+            )
+            alpha[ty0:ty1, tx0:tx1] = a
+            if tint is not None:
+                tint_ys.append(tint[0] + h0)
+                tint_xs.append(tint[1] + w0)
+                tint_rgb.append(tint[2])
+    if not tint_ys:
+        return alpha, _NO_TINTS
+    ys_all = np.concatenate(tint_ys)
+    xs_all = np.concatenate(tint_xs)
+    order = np.lexsort((xs_all, ys_all))  # row-major, as the channel encoder expects
+    return alpha, _LayerTints(
+        ys=ys_all[order], xs=xs_all[order], rgb=np.concatenate(tint_rgb)[order]
+    )
+
+
+def _soft_alpha_window(
+    m: np.ndarray,
+    orank: np.ndarray,
+    *,
+    rank: int,
+    rgb_self: np.ndarray,
+    rank_rgb: np.ndarray,
+    sigma: float,
+    core: tuple[int, int, int, int],
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
+    """Soft alpha (and lower-ink tints) of one window's core; see `_soft_layer_alpha`."""
+    c0, c1, k0, k1 = core
+    s = cv2.GaussianBlur(
+        m.astype(np.float32),
+        (0, 0),
+        sigmaX=sigma,
+        sigmaY=sigma,
+        borderType=cv2.BORDER_REPLICATE,
+    )
+    gx = cv2.Sobel(s, cv2.CV_32F, 1, 0, ksize=3, scale=0.125)
+    gy = cv2.Sobel(s, cv2.CV_32F, 0, 1, ksize=3, scale=0.125)
+    g = np.sqrt(gx * gx + gy * gy)
+    # Pixel coverage by the smooth outline (s = 0.5) from the signed distance to it.
+    cov = np.clip(0.5 - (0.5 - s) / np.maximum(g, 1e-3), 0.0, 1.0)
+    a = np.where(m, np.uint8(255), np.uint8(0))
+
+    outside = ~m & (orank < rank) & (cov >= 0.5 / 255.0)
+    outside &= _near_outline_corners(m)
+    if outside.any():  # the distance test is the costly one: only run it when it matters
+        outside &= _local_half_width(~m) >= _EDGE_MIN_GAP_HALF_WIDTH
+        a[outside] = np.minimum(np.rint(cov[outside] * 255.0), 127).astype(np.uint8)
+
+    interior = (
+        _neighbour(m, -1, 0) & _neighbour(m, 1, 0) & _neighbour(m, 0, -1) & _neighbour(m, 0, 1)
+    )
+    cand = (
+        m
+        & ~interior
+        & (orank == rank)
+        & (s >= _EDGE_INSIDE_MIN_BLUR)
+        & (cov <= 1.0 - 0.5 / 255.0)
+    )
+    cand[:c0] = False
+    cand[c1:] = False
+    cand[:, :k0] = False
+    cand[:, k1:] = False
+    cand &= _near_outline_corners(~m)
+    if cand.any():
+        cand &= _local_half_width(m) >= _EDGE_MIN_FEATURE_HALF_WIDTH
+    tint: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    ys, xs = np.nonzero(cand)
+    if ys.size:
+        gs = np.maximum(g[ys, xs], 1e-6)
+        sx = np.clip(np.rint(-gx[ys, xs] / gs * _EDGE_STEP_GAIN), -1, 1).astype(np.int64)
+        sy = np.clip(np.rint(-gy[ys, xs] / gs * _EDGE_STEP_GAIN), -1, 1).astype(np.int64)
+        ny = np.clip(ys + sy, 0, m.shape[0] - 1)
+        nx = np.clip(xs + sx, 0, m.shape[1] - 1)
+        nrank = orank[ny, nx].astype(np.int64)
+        amount = np.minimum(np.rint((1.0 - cov[ys, xs]) * 255.0), 127).astype(np.int64)
+        ok = (amount > 0) & ((sx != 0) | (sy != 0))
+        to_paper = ok & (nrank == 0)
+        a[ys[to_paper], xs[to_paper]] = (255 - amount[to_paper]).astype(np.uint8)
+        below = ok & (nrank > 0) & (nrank < rank)
+        if bool(below.any()):
+            share = (amount[below].astype(np.float32) / 255.0)[:, None]
+            mixed = (1.0 - share) * rgb_self + share * rank_rgb[nrank[below]].astype(np.float32)
+            tint = (ys[below], xs[below], np.clip(np.rint(mixed), 0, 255).astype(np.uint8))
+    return a[c0:c1, k0:k1], tint
+
+
+def _composite_soft_layer(
+    comp: np.ndarray, alpha: np.ndarray, rgb: tuple[int, int, int], tints: _LayerTints
+) -> None:
+    """Paint one soft layer over the running composite in place (normal blend, 8-bit)."""
+    rows = np.flatnonzero(alpha.any(axis=1))
+    if rows.size == 0:
+        return
+    cols = np.flatnonzero(alpha.any(axis=0))
+    t, b, lft, r = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+    a = alpha[t:b, lft:r]
+    view = comp[t:b, lft:r]
+    view[a == 255] = rgb
+    if tints.ys.size:
+        comp[tints.ys, tints.xs] = tints.rgb
+    ys, xs = np.nonzero((a > 0) & (a < 255))
+    if ys.size:
+        av = a[ys, xs].astype(np.uint32)[:, None]
+        base = view[ys, xs].astype(np.uint32)
+        ink = np.array(rgb, dtype=np.uint32)[None, :]
+        view[ys, xs] = ((base * (255 - av) + ink * av + 127) // 255).astype(np.uint8)
+
+
+def _encode_soft_layer_channels(
+    alpha_crop: np.ndarray,
+    *,
+    rgb: tuple[int, int, int],
+    tint_ys: np.ndarray,
+    tint_xs: np.ndarray,
+    tint_rgb: np.ndarray,
+) -> dict[int, bytes]:
+    """
+    PackBits channels for a layer with soft alpha and optional per-pixel colour tints.
+
+    The colour channels carry the ink colour across the whole layer box (Photoshop ignores
+    colour where alpha is 0), so untinted rows are constant: tiny and fast to encode, and
+    resampling the layer can never pull a dark fringe in from transparent pixels.
+    """
+    bh, bw = int(alpha_crop.shape[0]), int(alpha_crop.shape[1])
+    row_lengths: dict[int, list[int]] = {-1: [], 0: [], 1: [], 2: []}
+    row_chunks: dict[int, list[bytes]] = {-1: [], 0: [], 1: [], 2: []}
+    bounds = np.searchsorted(tint_ys, np.arange(bh + 1))
+    flat = {ch: _encode_constant_packbits_row(rgb[ch], bw) for ch in range(3)}
+    prev_key: bytes | None = None
+    prev_alpha = b""
+    for y in range(bh):
+        row = alpha_crop[y]
+        key = row.tobytes()
+        if key != prev_key:
+            prev_alpha = _encode_packbits_scanline_uint8(row)
+            prev_key = key
+        enc = {-1: prev_alpha}
+        lo, hi = int(bounds[y]), int(bounds[y + 1])
+        for ch in range(3):
+            if lo == hi:
+                enc[ch] = flat[ch]
+            else:
+                plane = np.full(bw, rgb[ch], dtype=np.uint8)
+                plane[tint_xs[lo:hi]] = tint_rgb[lo:hi, ch]
+                enc[ch] = _encode_packbits_scanline_uint8(plane)
+        for ch_id in (-1, 0, 1, 2):
+            row_lengths[ch_id].append(len(enc[ch_id]))
+            row_chunks[ch_id].append(enc[ch_id])
+    encoded: dict[int, bytes] = {}
+    for ch_id in (-1, 0, 1, 2):
+        buf = io.BytesIO()
+        buf.write(struct.pack(">H", 1))
+        buf.write(struct.pack(f">{bh}H", *row_lengths[ch_id]))
+        for chunk in row_chunks[ch_id]:
+            buf.write(chunk)
+        encoded[ch_id] = buf.getvalue()
+    return encoded
+
+
+def _encode_lspf_block(flags: int) -> bytes:
+    return PSD_RESOURCE_SIG + b"lspf" + struct.pack(">II", 4, flags)
+
+
+def _encode_bool_plane_rows(
+    plane: np.ndarray,
+    *,
+    true_val: int,
+    row_lengths: list[int],
+    encoded_rows: list[bytes],
+) -> None:
+    """PackBits-encode a boolean plane (`true_val` where True, 0 elsewhere), deduping rows."""
+    prev_key: bytes | None = None
+    prev_enc = b""
+    for y in range(int(plane.shape[0])):
+        row = plane[y]
+        key = row.tobytes()
+        if key != prev_key:
+            prev_enc = _encode_packbits_from_mask_row(row, true_val=true_val)
+            prev_key = key
+        row_lengths.append(len(prev_enc))
+        encoded_rows.append(prev_enc)
+
+
+def _print_layer_record(
+    *,
+    name: str,
+    rgb: tuple[int, int, int],
+    is_visible: bool,
+    mask: np.ndarray | None,
+    layer_id: int,
+    canvas_width: int,
+    canvas_height: int,
+    solid: bool = False,
+    lock_flags: int = 0,
+    alpha: np.ndarray | None = None,
+    tints: _LayerTints = _NO_TINTS,
+) -> tuple[bytes, list[bytes]]:
+    """
+    Encode one RGBA layer record plus its channel payloads (R, G, B, alpha).
+
+    Hard-edged from `mask`, or, when `alpha` (uint8, canvas-sized) is given, soft-edged
+    with `tints` overriding the layer colour at those pixels.
+    """
+    if alpha is not None and bool(alpha.any()):
+        rows = np.flatnonzero(alpha.any(axis=1))
+        cols = np.flatnonzero(alpha.any(axis=0))
+        top, bottom = int(rows[0]), int(rows[-1]) + 1
+        left, right = int(cols[0]), int(cols[-1]) + 1
+        ch_map = _encode_soft_layer_channels(
+            np.ascontiguousarray(alpha[top:bottom, left:right]),
+            rgb=rgb,
+            tint_ys=tints.ys - top,
+            tint_xs=tints.xs - left,
+            tint_rgb=tints.rgb,
+        )
+    elif alpha is not None:
+        top = left = bottom = right = 0
+        ch_map = _encode_layer_channels_packbits(None, rgb_r=0, rgb_g=0, rgb_b=0)
+    elif solid:
+        top, left, bottom, right = 0, 0, canvas_height, canvas_width
+        ch_map = _encode_layer_channels_packbits(
+            np.empty((canvas_height, canvas_width), dtype=bool),
+            rgb_r=rgb[0],
+            rgb_g=rgb[1],
+            rgb_b=rgb[2],
+            constant_alpha=255,
+        )
+    elif mask is not None and bool(mask.any()):
+        rows = np.flatnonzero(mask.any(axis=1))
+        cols = np.flatnonzero(mask.any(axis=0))
+        top, bottom = int(rows[0]), int(rows[-1]) + 1
+        left, right = int(cols[0]), int(cols[-1]) + 1
+        ch_map = _encode_layer_channels_packbits(
+            np.ascontiguousarray(mask[top:bottom, left:right]),
+            rgb_r=rgb[0],
+            rgb_g=rgb[1],
+            rgb_b=rgb[2],
+        )
+    else:
+        top = left = bottom = right = 0
+        ch_map = _encode_layer_channels_packbits(None, rgb_r=0, rgb_g=0, rgb_b=0)
+
+    ch_order = (0, 1, 2, -1)
+    ch_blobs = [ch_map[ch_id] for ch_id in ch_order]
+    extra_data = (
+        struct.pack(">II", 0, 0)
+        + _encode_pascal_name_padded4(name)
+        + _encode_luni_block(name)
+        + _encode_lyid_block(layer_id)
+        + (_encode_lspf_block(lock_flags) if lock_flags else b"")
+    )
+    # Flags: bit 0 = transparency protected, bit 1 = hidden.
+    flags = (0 if is_visible else 0x02) | (0x01 if lock_flags & 0x01 else 0)
+    rec = io.BytesIO()
+    rec.write(struct.pack(">4iH", top, left, bottom, right, len(ch_order)))
+    for ch_id, blob in zip(ch_order, ch_blobs, strict=True):
+        rec.write(struct.pack(">hI", ch_id, len(blob)))
+    rec.write(PSD_RESOURCE_SIG)
+    rec.write(b"norm")
+    rec.write(struct.pack(">4B", 255, 0, flags, 0))
+    rec.write(struct.pack(">I", len(extra_data)))
+    rec.write(extra_data)
+    return rec.getvalue(), ch_blobs
+
+
+def _soft_plate_partition(
+    ordered: Sequence[PsdLayerSpec], canvas_width: int, canvas_height: int
+) -> np.ndarray:
+    """
+    Resolve soft (anti-aliased) plates into one screen per pixel: the ink with the most
+    coverage wins, and pixels that are less than half inked stay paper (-1).
+    """
+    best = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
+    total = np.zeros((canvas_height, canvas_width), dtype=np.uint16)
+    labels = np.full((canvas_height, canvas_width), -1, dtype=np.int16)
+    for idx, plate in enumerate(ordered):
+        m = decode_plate_mask_alpha_png(
+            plate.mask_png_bytes, expected_width=canvas_width, expected_height=canvas_height
+        )
+        win = m > best
+        labels[win] = idx
+        best[win] = m[win]
+        total += m
+        del m, win
+    labels[total < 128] = -1
+    return labels
+
+
+def build_print_ready_psd(
+    *,
+    canvas_width: int,
+    canvas_height: int,
+    plates: Sequence[PsdLayerSpec],
+    dpi_x: float | None = None,
+    dpi_y: float | None = None,
+    layer_stack_top_to_bottom: Sequence[int] | None = None,
+    spot_solidity: int = PRINT_PSD_SPOT_SOLIDITY,
+    soft_layer_edges: bool = True,
+    progress: Callable[[float], None] | None = None,
+) -> bytes:
+    """
+    One Photoshop file that is ready for print: layers to look at and spot channels to output.
+
+    - RGB document (ColorMode=3) carrying the production resolution (ResolutionInfo).
+    - One pixel-registered layer per ink, named ``"N. Name (#HEX)"`` and filled with the ink
+      colour. Neighbouring layers meet with no seams, halos or white fringes; they only
+      overlap where trapping was asked for, with the darker ink on top. Layer positions
+      are locked to protect registration.
+    - `soft_layer_edges` (default): layer edges are anti-aliased along a smoothed outline so
+      curves look smooth when zoomed in, like the original artwork, while each layer at
+      50 % opacity threshold (alpha >= 128) is still exactly its screen. Off: hard edges
+      (alpha 0 or 255), every layer pixel-identical to its screen.
+    - A locked white "Paper" layer at the bottom, so the composite is opaque.
+    - One named Spot Channel per ink (ink colour, solidity, ``0 = 100% ink``) holding
+      exactly the screen that will be engraved, in screen order. Spot channels are always
+      hard: they are what gets engraved.
+
+    Soft (anti-aliased) plates are resolved to one screen per pixel first, because a
+    rotary screen either carries ink at a pixel or it does not. `progress` (optional) is
+    called with the share of the work done, from 0 to 1, as the layers are built.
+    """
+    _validate_psd_canvas(canvas_width, canvas_height, plates)
+    ordered = sorted(plates, key=lambda p: p.sort_order)
+    n = len(ordered)
+    if 3 + n > PSD_MAX_CHANNELS:
+        raise SeparationEngineError(
+            code="PSD_CHANNEL_LIMIT_EXCEEDED",
+            message=(
+                f"Print-ready PSD requires {3 + n} channels, exceeding Photoshop's 8BPS limit "
+                f"of {PSD_MAX_CHANNELS} channels."
+            ),
+        )
+    stack = list(layer_stack_top_to_bottom) if layer_stack_top_to_bottom is not None else []
+    if sorted(stack) != list(range(n)):
+        stack = list(range(n))
+    # rank: higher = nearer the top of the Layers panel.
+    rank = {plate_idx: n - pos for pos, plate_idx in enumerate(stack)}
+
+    rgbs = [(int(p.rgb_r), int(p.rgb_g), int(p.rgb_b)) for p in ordered]
+    names = [_format_layer_display_name(i, p.name, p.colour_hex) for i, p in enumerate(ordered)]
+
+    def _render(get_mask: Callable[[int], np.ndarray]) -> bytes:
+        comp = np.full((canvas_height, canvas_width, 3), 255, dtype=np.uint8)
+        comp_rank = np.zeros((canvas_height, canvas_width), dtype=np.int16)
+        # Rank of the top-most screen at each pixel, hidden plates included (0 = paper).
+        owner_rank = (
+            np.zeros((canvas_height, canvas_width), dtype=np.int16) if soft_layer_edges else None
+        )
+        spot_lengths: list[int] = []
+        spot_rows: list[bytes] = []
+        records: dict[int, tuple[bytes, list[bytes]]] = {}
+        # Two passes over the screens when edges are soft (spot rows first, then layers).
+        steps = (2 * n if owner_rank is not None else n) or 1
+        done = 0
+
+        def _tick() -> None:
+            nonlocal done
+            done += 1
+            if progress is not None:
+                progress(min(1.0, done / steps))
+
+        for idx, plate in enumerate(ordered):
+            mask = get_mask(idx)
+            # Spot channel polarity: 0 = 100% ink, 255 = paper.
+            _encode_bool_plane_rows(
+                ~mask, true_val=255, row_lengths=spot_lengths, encoded_rows=spot_rows
+            )
+            if owner_rank is not None:
+                np.maximum(owner_rank, np.int16(rank[idx]), out=owner_rank, where=mask)
+                del mask
+                _tick()
+                continue
+            if plate.is_visible:
+                top_here = mask & (comp_rank < rank[idx])
+                comp[top_here] = rgbs[idx]
+                comp_rank[top_here] = rank[idx]
+                del top_here
+            records[idx] = _print_layer_record(
+                name=names[idx],
+                rgb=rgbs[idx],
+                is_visible=bool(plate.is_visible),
+                mask=mask,
+                layer_id=idx + 2,
+                canvas_width=canvas_width,
+                canvas_height=canvas_height,
+                lock_flags=_LSPF_LOCK_POSITION,
+            )
+            del mask
+            _tick()
+
+        if owner_rank is not None:
+            rank_rgb = np.full((n + 1, 3), 255, dtype=np.uint8)
+            for idx in range(n):
+                rank_rgb[rank[idx]] = rgbs[idx]
+            # Bottom to top, so the composite is painted exactly as Photoshop stacks layers.
+            for idx in reversed(stack):
+                mask = get_mask(idx)
+                alpha, tints = _soft_layer_alpha(
+                    mask, rank=rank[idx], owner_rank=owner_rank, rank_rgb=rank_rgb
+                )
+                del mask
+                if ordered[idx].is_visible:
+                    _composite_soft_layer(comp, alpha, rgbs[idx], tints)
+                records[idx] = _print_layer_record(
+                    name=names[idx],
+                    rgb=rgbs[idx],
+                    is_visible=bool(ordered[idx].is_visible),
+                    mask=None,
+                    layer_id=idx + 2,
+                    canvas_width=canvas_width,
+                    canvas_height=canvas_height,
+                    lock_flags=_LSPF_LOCK_POSITION,
+                    alpha=alpha,
+                    tints=tints,
+                )
+                del alpha, tints
+                _tick()
+            del owner_rank
+
+        # Layer records are stored bottom-to-top: paper first, then the stack reversed.
+        sequence = [
+            _print_layer_record(
+                name=PRINT_PSD_PAPER_LAYER_NAME,
+                rgb=(255, 255, 255),
+                is_visible=True,
+                mask=None,
+                layer_id=1,
+                canvas_width=canvas_width,
+                canvas_height=canvas_height,
+                solid=True,
+                lock_flags=_LSPF_LOCK_ALL,
+            )
+        ] + [records[i] for i in reversed(stack)]
+
+        layer_info = io.BytesIO()
+        layer_info.write(struct.pack(">h", len(sequence)))  # positive: composite is opaque
+        for rec_bytes, _ in sequence:
+            layer_info.write(rec_bytes)
+        for _, blobs in sequence:
+            for blob in blobs:
+                layer_info.write(blob)
+        layer_info_bytes = layer_info.getvalue()
+        if len(layer_info_bytes) % 2:
+            layer_info_bytes += b"\x00"
+        layer_and_mask = (
+            struct.pack(">I", len(layer_info_bytes)) + layer_info_bytes + struct.pack(">I", 0)
+        )
+
+        comp_lengths: list[int] = []
+        comp_rows: list[bytes] = []
+        for ch in range(3):
+            _encode_packbits_plane_rows(comp[:, :, ch], comp_lengths, comp_rows)
+        del comp, comp_rank
+
+        spot_res = _build_spot_channel_resources(ordered, spot_solidity=spot_solidity)
+        out = io.BytesIO()
+        out.write(
+            struct.pack(
+                ">4sH6sHIIHH",
+                PSD_SIGNATURE,
+                PSD_VERSION,
+                b"\x00" * 6,
+                3 + n,
+                canvas_height,
+                canvas_width,
+                8,
+                PSD_COLOR_MODE_RGB,
+            )
+        )
+        out.write(struct.pack(">I", 0))
+        out.write(_build_image_resources(dpi_x, dpi_y, extra_blocks=spot_res))
+        out.write(struct.pack(">I", len(layer_and_mask)))
+        out.write(layer_and_mask)
+        out.write(struct.pack(">H", 1))
+        all_lengths = comp_lengths + spot_lengths
+        out.write(struct.pack(f">{len(all_lengths)}H", *all_lengths))
+        for row in comp_rows:
+            out.write(row)
+        for row in spot_rows:
+            out.write(row)
+        return out.getvalue()
+
+    # Each screen's PNG is decoded once; the second (soft-edge) pass reads it back from a
+    # bit-packed copy (1/8 of the memory of a bool mask, and far faster than a PNG decode).
+    packed: dict[int, np.ndarray] = {}
+
+    def _binary_mask(idx: int) -> np.ndarray:
+        hit = packed.get(idx)
+        if hit is not None:
+            bits = np.unpackbits(hit, count=canvas_width * canvas_height)
+            return bits.view(np.bool_).reshape(canvas_height, canvas_width)
+        m = decode_plate_mask_alpha_png(
+            ordered[idx].mask_png_bytes,
+            expected_width=canvas_width,
+            expected_height=canvas_height,
+        )
+        if bool(np.any((m > 0) & (m < 255))):
+            raise _SoftMaskFoundError
+        b = m > 0
+        if soft_layer_edges:
+            packed[idx] = np.packbits(b)
+        return b
+
+    try:
+        return _render(_binary_mask)
+    except _SoftMaskFoundError:
+        packed.clear()
+        labels = _soft_plate_partition(ordered, canvas_width, canvas_height)
+        return _render(lambda idx: labels == idx)
+
+
 def _build_spot_channel_resources(
     ordered_plates: Sequence[PsdLayerSpec],
     *,
@@ -698,9 +1379,7 @@ def _build_spot_channel_resources(
         r16 = int(plate.rgb_r) * 257
         g16 = int(plate.rgb_g) * 257
         b16 = int(plate.rgb_b) * 257
-        display_buf.write(
-            struct.pack(">6HB", 0, r16, g16, b16, 0, solidity, PSD_ALPHA_KIND_SPOT)
-        )
+        display_buf.write(struct.pack(">6HB", 0, r16, g16, b16, 0, solidity, PSD_ALPHA_KIND_SPOT))
         display_legacy_buf.write(
             struct.pack(">6H2B", 0, r16, g16, b16, 0, solidity, PSD_ALPHA_KIND_SPOT, 0)
         )
@@ -713,6 +1392,19 @@ def _build_spot_channel_resources(
         (PSD_RESOURCE_ALPHA_IDENTIFIERS, alpha_ids_buf.getvalue()),
         (PSD_RESOURCE_DISPLAY_INFO, display_buf.getvalue()),
     ]
+
+
+def _all_plates_binary(
+    ordered: Sequence[PsdLayerSpec], canvas_width: int, canvas_height: int
+) -> bool:
+    """True when every plate mask is strictly 0/255 (real screens, not soft previews)."""
+    for plate in ordered:
+        m = decode_plate_mask_alpha_png(
+            plate.mask_png_bytes, expected_width=canvas_width, expected_height=canvas_height
+        )
+        if bool(np.any((m > 0) & (m < 255))):
+            return False
+    return True
 
 
 def build_multichannel_spot_psd(
@@ -784,6 +1476,10 @@ def build_multichannel_spot_psd(
             _encode_packbits_plane_rows(comp_rgba[:, :, ch_idx], row_lengths, encoded_rows)
         del comp_rgba
 
+    # A set of binary screens is exported exactly as engraved, so intentional overlap
+    # (trapping) survives into the spot channels. As soon as any plate is soft, every plate is
+    # knocked out under the plates above it so the channels never double-ink.
+    exact_screens = _all_plates_binary(ordered, canvas_width, canvas_height)
     remain: np.ndarray | None = None
     has_occlusion = False
     for plate in ordered:
@@ -795,7 +1491,7 @@ def build_multichannel_spot_psd(
         # Convert Porter-Duff Normal-Over layer alpha into knocked-out net spot ink coverage
         # so Photoshop ColorMode=7 Spot Channels do not over-ink occluded underbase plates
         # (disjoint plates keep remain == 1.0 bit-for-bit; 0 = 100% solid ink, 255 = paper).
-        if has_occlusion and remain is not None:
+        if not exact_screens and has_occlusion and remain is not None:
             mask_f = mask_u8.astype(np.float32) / np.float32(255.0)
             eff_u8 = np.clip(np.rint(mask_f * remain * np.float32(255.0)), 0, 255).astype(np.uint8)
         else:
@@ -806,9 +1502,7 @@ def build_multichannel_spot_psd(
             if remain is None:
                 remain = np.ones((canvas_height, canvas_width), dtype=np.float32)
             cur_f = (
-                mask_f
-                if mask_f is not None
-                else (mask_u8.astype(np.float32) / np.float32(255.0))
+                mask_f if mask_f is not None else (mask_u8.astype(np.float32) / np.float32(255.0))
             )
             remain *= np.float32(1.0) - cur_f
             has_occlusion = True
@@ -916,38 +1610,50 @@ def _decode_image_data_planes(
     channels: int,
     height: int,
     width: int,
+    decode: bool = True,
 ) -> np.ndarray:
-    """Decode merged/channel Image Data section into a `(H, W, C)` uint8 array."""
+    """
+    Decode merged/channel Image Data section into a `(H, W, C)` uint8 array.
+
+    With `decode=False` every scanline is still checked strictly, but no pixels are
+    produced (an empty array is returned): what the inspector needs, without allocating
+    gigabytes for a print-size file.
+    """
     if offset + 2 > len(psd_bytes):
         raise ValueError("Missing PSD Image Data compression header.")
     comp = struct.unpack_from(">H", psd_bytes, offset)[0]
     offset += 2
-    out = np.zeros((height, width, channels), dtype=np.uint8)
+    out = (
+        np.zeros((height, width, channels), dtype=np.uint8)
+        if decode
+        else np.zeros((0, 0, channels), dtype=np.uint8)
+    )
     if comp == 1:
         total_rows = channels * height
         if offset + (total_rows * 2) > len(psd_bytes):
             raise ValueError("Truncated PSD Image Data PackBits row length table.")
         row_lens = struct.unpack_from(f">{total_rows}H", psd_bytes, offset)
         offset += total_rows * 2
-        idx = 0
         for ch_idx in range(channels):
-            band_bytes = bytearray()
-            for _ in range(height):
-                rlen = row_lens[idx]
-                idx += 1
-                if offset + rlen > len(psd_bytes):
-                    raise ValueError("Truncated PSD Image Data PackBits scanline.")
-                band_bytes.extend(packbits_decode_bytes(psd_bytes[offset : offset + rlen], width))
-                offset += rlen
-            out[:, :, ch_idx] = np.frombuffer(bytes(band_bytes), dtype=np.uint8).reshape(
-                (height, width)
-            )
+            ch_rows = row_lens[ch_idx * height : (ch_idx + 1) * height]
+            try:
+                if decode:
+                    out[:, :, ch_idx] = decode_packbits_plane(
+                        psd_bytes, offset, ch_rows, height=height, width=width
+                    )
+                else:
+                    validate_packbits_plane(
+                        psd_bytes, offset, ch_rows, height=height, width=width
+                    )
+            except ValueError as exc:
+                raise ValueError(f"PSD Image Data channel {ch_idx}: {exc}") from exc
+            offset += sum(ch_rows)
     elif comp == 0:
         expected_raw = channels * height * width
         if len(psd_bytes) - offset != expected_raw:
             raise ValueError("Raw merged PSD image byte count mismatch.")
         plane_size = height * width
-        for ch_idx in range(channels):
+        for ch_idx in range(channels if decode else 0):
             start = offset + ch_idx * plane_size
             out[:, :, ch_idx] = np.frombuffer(
                 psd_bytes[start : start + plane_size], dtype=np.uint8
@@ -1122,10 +1828,9 @@ def inspect_psd_bytes(psd_bytes: bytes) -> PsdInspectionSummary:
                 if bh > 0 and bw > 0:
                     if comp_mode == 1:
                         row_lens = struct.unpack_from(f">{bh}H", ch_blob, 2)
-                        pos = 2 + (bh * 2)
-                        for rlen in row_lens:
-                            packbits_decode_bytes(ch_blob[pos : pos + rlen], bw)
-                            pos += rlen
+                        validate_packbits_plane(
+                            ch_blob, 2 + (bh * 2), row_lens, height=bh, width=bw
+                        )
                     elif comp_mode == 0:
                         if len(ch_blob) - 2 != bh * bw:
                             raise ValueError("Raw PSD layer channel byte count mismatch.")
@@ -1140,6 +1845,7 @@ def inspect_psd_bytes(psd_bytes: bytes) -> PsdInspectionSummary:
         channels=channels,
         height=height,
         width=width,
+        decode=False,
     )
 
     spot_channel_count = (
@@ -1225,12 +1931,9 @@ def decode_layered_psd_pixels(
             comp_mode = struct.unpack_from(">H", ch_blob, 0)[0]
             if comp_mode == 1:
                 row_lens = struct.unpack_from(f">{bh}H", ch_blob, 2)
-                pos = 2 + (bh * 2)
-                band_rows = bytearray()
-                for rlen in row_lens:
-                    band_rows.extend(packbits_decode_bytes(ch_blob[pos : pos + rlen], bw))
-                    pos += rlen
-                plane = np.frombuffer(bytes(band_rows), dtype=np.uint8).reshape((bh, bw))
+                plane = decode_packbits_plane(
+                    ch_blob, 2 + (bh * 2), row_lens, height=bh, width=bw
+                )
             else:
                 plane = np.frombuffer(ch_blob[2:], dtype=np.uint8).reshape((bh, bw))
             band = channel_to_band[ch_id]
@@ -1360,9 +2063,7 @@ def build_openraster_ora(
             )
         if include_background_reference:
             bg = np.full((canvas_height, canvas_width, 4), 255, dtype=np.uint8)
-            v_bg = pyvips.Image.new_from_memory(
-                bg.data, canvas_width, canvas_height, 4, "uchar"
-            )
+            v_bg = pyvips.Image.new_from_memory(bg.data, canvas_width, canvas_height, 4, "uchar")
             zf.writestr("data/layer_bg.png", bytes(v_bg.write_to_buffer(".png", compression=6)))
             del v_bg, bg
             xml_layers.append(
@@ -1373,18 +2074,14 @@ def build_openraster_ora(
         comp_u8 = np.zeros((canvas_height, canvas_width, 4), dtype=np.uint8)
         comp_u8[:, :, :3] = np.clip(np.rint(comp_f), 0, 255).astype(np.uint8)
         comp_u8[:, :, 3] = np.clip(np.rint(comp_a_f * 255.0), 0, 255).astype(np.uint8)
-        v_comp = pyvips.Image.new_from_memory(
-            comp_u8.data, canvas_width, canvas_height, 4, "uchar"
-        )
+        v_comp = pyvips.Image.new_from_memory(comp_u8.data, canvas_width, canvas_height, 4, "uchar")
         zf.writestr("mergedimage.png", bytes(v_comp.write_to_buffer(".png", compression=6)))
         del v_comp, comp_u8, comp_f, comp_a_f
 
         stack_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             f'<image version="0.0.5" w="{canvas_width}" h="{canvas_height}">\n'
-            "  <stack>\n"
-            + "\n".join(xml_layers)
-            + "\n  </stack>\n</image>\n"
+            "  <stack>\n" + "\n".join(xml_layers) + "\n  </stack>\n</image>\n"
         )
         zf.writestr("stack.xml", stack_xml.encode("utf-8"))
 

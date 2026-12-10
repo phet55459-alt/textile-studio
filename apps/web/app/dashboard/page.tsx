@@ -2,62 +2,66 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-import {
-  EmptyState,
-  ErrorState,
-  SkeletonCard,
-  SkeletonTable,
-  TruncatedText,
-} from "@/components/feedback/states";
-import { PageHeader } from "@/components/layout/page-header";
+import { ErrorState } from "@/components/feedback/states";
 import { ProtectedGate } from "@/components/protected-gate";
-import { CountUp, SpotlightCard } from "@/components/react-bits";
-import { Badge } from "@/components/ui/badge";
-import { Button, ButtonLink } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import { FolderIcon, PlusIcon, RefreshIcon } from "@/components/ui/icons";
-import { DataTable, type TableColumn } from "@/components/ui/table";
-import { Tabs } from "@/components/ui/tabs";
+import { ArrowRightIcon } from "@/components/ui/icons";
+import { useToast } from "@/components/ui/toast";
 import { useAuth } from "@/features/auth/auth-context";
-import { ActivityTimeline } from "@/features/projects/activity-feed";
-import {
-  formatTimestamp,
-  formatWorkflowLabel,
-  JOB_STATUS_META,
-  PROJECT_STATUS_META,
-} from "@/features/projects/formatters";
-import { ProjectFormDialog } from "@/features/projects/project-form-dialog";
-import { ApiClientError, getDashboardSummary } from "@/services/api-client";
-import type { DashboardSummary, JobSummary, ProjectSummary } from "@/types/api";
+import { ArtworkDropZone } from "@/features/studio/artwork-drop-zone";
+import { DesignCard, DesignCardSkeleton } from "@/features/studio/design-card";
+import { createDesignFromFile, type QuickCreateStage } from "@/features/studio/quick-create";
+import { ApiClientError, listJobs } from "@/services/api-client";
+import type { JobSummary } from "@/types/api";
 
-function DashboardContent() {
+const STAGE_LABEL: Record<QuickCreateStage, string> = {
+  preparing: "Creating your design…",
+  uploading: "Uploading artwork…",
+  analysing: "Finding the inks…",
+};
+
+function greeting(): string {
+  const h = new Date().getHours();
+  if (h < 12) {
+    return "Good morning";
+  }
+  if (h < 18) {
+    return "Good afternoon";
+  }
+  return "Good evening";
+}
+
+function StudioHome() {
   const router = useRouter();
-  const { activeOrganization, workspaceRevision, hasPermission } = useAuth();
+  const toast = useToast();
+  const { me, activeOrganization, workspaceRevision, hasPermission } = useAuth();
   const orgId = activeOrganization?.organization_id ?? null;
-  const canCreateProject = hasPermission("project:create");
+  const canCreate = hasPermission("project:create") && hasPermission("artwork:upload");
 
-  const [summary, setSummary] = useState<DashboardSummary | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [createOpen, setCreateOpen] = useState(false);
+  const [recent, setRecent] = useState<JobSummary[] | null>(null);
+  const [total, setTotal] = useState(0);
+  const [recentError, setRecentError] = useState<string | null>(null);
+  const [stage, setStage] = useState<QuickCreateStage | null>(null);
+  const [progress, setProgress] = useState<number | null>(null);
+  const [fileName, setFileName] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const loadDashboard = useCallback(async () => {
+  const loadRecent = useCallback(async () => {
     if (!orgId) {
       return;
     }
-    setLoading(true);
-    setError(null);
+    setRecentError(null);
     try {
-      const data = await getDashboardSummary(orgId);
-      setSummary(data);
+      const page = await listJobs(orgId, { sort: "updated_desc", page_size: 8 });
+      setRecent(page.items.filter((j) => j.status !== "archived"));
+      setTotal(page.total);
     } catch (err) {
-      setError(
-        err instanceof ApiClientError ? err.message : "Unable to load workspace dashboard summary."
+      // Never show "no designs yet" when the list simply failed to load.
+      setRecent(null);
+      setRecentError(
+        err instanceof ApiClientError ? err.message : "Couldn't load your recent designs."
       );
-    } finally {
-      setLoading(false);
     }
   }, [orgId]);
 
@@ -65,435 +69,156 @@ function DashboardContent() {
     if (workspaceRevision < 0) {
       return;
     }
-    void loadDashboard();
-  }, [loadDashboard, workspaceRevision]);
+    void loadRecent();
+  }, [loadRecent, workspaceRevision]);
 
-  const jobColumns: TableColumn<JobSummary>[] = [
-    {
-      key: "name",
-      header: "Job",
-      render: (job) => (
-        <div className="min-w-0">
-          <Link
-            href={`/jobs/${job.id}`}
-            className="font-medium text-ink underline-offset-4 hover:text-accent-text hover:underline"
-          >
-            <TruncatedText text={job.name} />
-          </Link>
-          {job.customer_reference && (
-            <p className="font-mono text-xs text-muted">{job.customer_reference}</p>
-          )}
-        </div>
-      ),
-    },
-    {
-      key: "project",
-      header: "Project",
-      render: (job) => (
-        <Link
-          href={`/projects/${job.project_id}`}
-          className="text-xs font-medium text-ink-secondary hover:text-accent-text hover:underline"
-        >
-          <TruncatedText text={job.project_name} className="max-w-[14rem]" />
-        </Link>
-      ),
-    },
-    {
-      key: "workflow",
-      header: "Workflow",
-      render: (job) => (
-        <span className="whitespace-nowrap text-xs text-muted">
-          {formatWorkflowLabel(job.workflow_type)}
-        </span>
-      ),
-    },
-    {
-      key: "assignee",
-      header: "Assignee",
-      render: (job) => (
-        <span className="text-xs text-ink-secondary">
-          {job.assigned_to?.full_name ?? "Unassigned"}
-        </span>
-      ),
-    },
-    {
-      key: "status",
-      header: "Status",
-      render: (job) => {
-        const meta = JOB_STATUS_META[job.status];
-        return (
-          <Badge variant={meta.variant} dot>
-            {meta.label}
-          </Badge>
-        );
-      },
-    },
-    {
-      key: "updated",
-      header: "Updated",
-      align: "right",
-      render: (job) => (
-        <time dateTime={job.updated_at} className="whitespace-nowrap font-mono text-xs text-muted">
-          {formatTimestamp(job.updated_at)}
-        </time>
-      ),
-    },
-  ];
+  useEffect(() => () => abortRef.current?.abort(), []);
 
-  const countInProgress =
-    (summary?.counts.jobs_by_status["draft"] ?? 0) +
-    (summary?.counts.jobs_by_status["processing"] ?? 0);
-  const countNeedsReview = summary?.counts.jobs_by_status["needs_review"] ?? 0;
-  const countApprovedOrExported =
-    (summary?.counts.jobs_by_status["approved"] ?? 0) +
-    (summary?.counts.jobs_by_status["exported"] ?? 0);
+  async function handleFile(file: File) {
+    if (!orgId) {
+      return;
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setFileName(file.name);
+    setProgress(null);
+    try {
+      const jobId = await createDesignFromFile({
+        organizationId: orgId,
+        file,
+        onStage: setStage,
+        onProgress: setProgress,
+        signal: controller.signal,
+      });
+      router.push(`/jobs/${jobId}`);
+    } catch (err) {
+      setStage(null);
+      setFileName(null);
+      if (err instanceof ApiClientError && err.code === "UPLOAD_CANCELLED") {
+        return;
+      }
+      toast.error(err instanceof ApiClientError ? err.message : "Couldn't start that design.");
+    }
+  }
+
+  const firstName = me?.user.full_name?.split(" ")[0] ?? "";
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title={activeOrganization?.organization_name ?? "Workspace Dashboard"}
-        description="Live project collections, active prepress jobs, review queues, and workspace activity."
-        meta={
-          activeOrganization && (
-            <>
-              <Badge variant="accent">{activeOrganization.role_name}</Badge>
-              <Badge variant="neutral" monospace>
-                {activeOrganization.organization_slug}
-              </Badge>
-            </>
-          )
-        }
-        actions={
-          <>
-            <Button
-              variant="outline"
-              size="sm"
-              leftIcon={<RefreshIcon className="h-3.5 w-3.5" />}
-              onClick={() => void loadDashboard()}
-              disabled={loading}
-            >
-              Refresh
-            </Button>
-            <ButtonLink href="/projects" variant="outline" size="sm">
-              View all projects
-            </ButtonLink>
-            {canCreateProject && (
-              <Button
-                variant="primary"
-                size="sm"
-                leftIcon={<PlusIcon className="h-3.5 w-3.5" />}
-                onClick={() => setCreateOpen(true)}
-              >
-                New project
-              </Button>
-            )}
-          </>
-        }
-      />
-
-      {loading && (
-        <div className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <SkeletonCard rows={1} />
-            <SkeletonCard rows={1} />
-            <SkeletonCard rows={1} />
-            <SkeletonCard rows={1} />
-          </div>
-          <SkeletonTable rows={4} />
+    <div className="mx-auto max-w-5xl space-y-12 pb-12 pt-4 sm:pt-8">
+      <section className="ts-fade-up space-y-6">
+        <div className="space-y-3 text-center">
+          <p className="text-sm font-medium text-muted">
+            {greeting()}
+            {firstName ? `, ${firstName}` : ""}
+          </p>
+          <h1 className="text-balance text-3xl font-semibold tracking-tight text-ink sm:text-[2.6rem] sm:leading-[1.1]">
+            Artwork in. Print-ready screens out.
+          </h1>
+          <p className="mx-auto max-w-xl text-pretty text-base text-muted">
+            Drop a design and Textile Studio finds the inks, separates every screen and prepares
+            Photoshop and engraving files at 300 dpi.
+          </p>
         </div>
-      )}
 
-      {!loading && error && (
-        <ErrorState
-          title="Failed to load workspace dashboard"
-          message={error}
-          onRetry={() => void loadDashboard()}
-        />
-      )}
-
-      {!loading && !error && summary && (
-        <>
-          <div className="grid gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-            <SpotlightCard spotlightColor="#3979D8">
-              <CardContent compact className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-muted">
-                    Active Projects
-                  </p>
-                  <span className="h-2 w-2 rounded-full bg-accent-text" aria-hidden="true" />
-                </div>
-                <p className="text-2xl font-semibold tabular-nums text-ink">
-                  <CountUp to={summary.counts.active_projects} trigger="load" duration={0.45} />
-                </p>
-                <p className="text-xs text-muted">{summary.counts.archived_projects} archived</p>
-              </CardContent>
-            </SpotlightCard>
-
-            <SpotlightCard spotlightColor="#3979D8">
-              <CardContent compact className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-muted">
-                    Total Jobs
-                  </p>
-                  <span className="h-2 w-2 rounded-full bg-blue-400" aria-hidden="true" />
-                </div>
-                <p className="text-2xl font-semibold tabular-nums text-ink">
-                  <CountUp to={summary.counts.total_jobs} trigger="load" duration={0.45} />
-                </p>
-                <p className="text-xs text-muted">
-                  Across {summary.counts.total_projects} project
-                  {summary.counts.total_projects === 1 ? "" : "s"}
-                </p>
-              </CardContent>
-            </SpotlightCard>
-
-            <SpotlightCard spotlightColor="#F59E0B">
-              <CardContent compact className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-muted">
-                    Draft &amp; Processing
-                  </p>
-                  <span className="h-2 w-2 rounded-full bg-amber-400" aria-hidden="true" />
-                </div>
-                <p className="text-2xl font-semibold tabular-nums text-ink">
-                  <CountUp to={countInProgress} trigger="load" duration={0.45} />
-                </p>
-                <p className="text-xs text-muted">
-                  {summary.counts.jobs_by_status["draft"] ?? 0} draft ·{" "}
-                  {summary.counts.jobs_by_status["processing"] ?? 0} processing
-                </p>
-              </CardContent>
-            </SpotlightCard>
-
-            <SpotlightCard spotlightColor="#10B981">
-              <CardContent compact className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-muted">
-                    Review &amp; Approved
-                  </p>
-                  <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
-                </div>
-                <p className="text-2xl font-semibold tabular-nums text-ink">
-                  <CountUp
-                    to={countNeedsReview + countApprovedOrExported}
-                    trigger="load"
-                    duration={0.45}
+        {canCreate ? (
+          <ArtworkDropZone
+            onFile={(f) => void handleFile(f)}
+            disabled={stage !== null}
+            busyContent={
+              stage ? (
+                <div className="flex w-full max-w-sm flex-col items-center gap-4" aria-live="polite">
+                  <span
+                    aria-hidden="true"
+                    className="h-10 w-10 animate-spin rounded-full border-[3px] border-accent-soft border-t-accent"
                   />
-                </p>
-                <p className="text-xs text-muted">
-                  {countNeedsReview} awaiting review · {countApprovedOrExported} ready
-                </p>
-              </CardContent>
-            </SpotlightCard>
-          </div>
+                  <div className="space-y-1">
+                    <p className="text-lg font-semibold text-ink">{STAGE_LABEL[stage]}</p>
+                    {fileName && <p className="ts-truncate text-sm text-muted">{fileName}</p>}
+                  </div>
+                  {stage === "uploading" && (
+                    <progress
+                      className="ts-progress"
+                      max={100}
+                      value={progress ?? undefined}
+                      aria-label="Upload progress"
+                    />
+                  )}
+                </div>
+              ) : undefined
+            }
+          />
+        ) : (
+          <p className="rounded-xl border border-border bg-surface p-6 text-center text-sm text-muted">
+            Your role can view designs but not add new ones.
+          </p>
+        )}
 
-          {summary.counts.total_projects === 0 ? (
-            <EmptyState
-              icon={<FolderIcon className="h-4 w-4" />}
-              title="Welcome to your textile prepress workspace"
-              description={
-                canCreateProject
-                  ? "No projects exist in this organization yet. Create your first project to organize customer jobs, track status transitions, and collaborate across prepress roles."
-                  : "No projects exist in this organization yet. Ask an Owner, Designer, or Prepress Operator to create the first project."
-              }
-              action={
-                canCreateProject ? (
-                  <Button
-                    variant="primary"
-                    leftIcon={<PlusIcon className="h-4 w-4" />}
-                    onClick={() => setCreateOpen(true)}
-                  >
-                    Create first project
-                  </Button>
-                ) : (
-                  <ButtonLink href="/projects" variant="outline">
-                    Open projects directory
-                  </ButtonLink>
-                )
-              }
-            />
-          ) : (
-            <Tabs
-              label="Dashboard views"
-              items={[
-                {
-                  id: "overview",
-                  label: "Overview",
-                  badge: <Badge variant="neutral">{summary.counts.total_jobs}</Badge>,
-                  content: (
-                    <div className="grid gap-5 xl:grid-cols-3">
-                      <Card className="xl:col-span-2">
-                        <CardHeader
-                          title="Recent Production Jobs"
-                          description="Latest updated jobs across your active and archived projects."
-                          actions={
-                            <ButtonLink href="/projects" size="sm" variant="ghost">
-                              Browse projects
-                            </ButtonLink>
-                          }
-                        />
-                        <CardContent>
-                          <DataTable
-                            caption="Recent production jobs"
-                            dense
-                            columns={jobColumns}
-                            rows={summary.recent_jobs}
-                            getRowKey={(job) => job.id}
-                            emptyState={
-                              <EmptyState
-                                title="No jobs created yet"
-                                description="Open a project to create your first production job."
-                                action={
-                                  <ButtonLink href="/projects" variant="outline" size="sm">
-                                    Open projects
-                                  </ButtonLink>
-                                }
-                              />
-                            }
-                          />
-                        </CardContent>
-                      </Card>
+        <ol className="mx-auto grid max-w-3xl grid-cols-1 gap-3 text-sm sm:grid-cols-3">
+          {[
+            ["1", "Drop artwork", "PNG or JPEG, any size"],
+            ["2", "Check the colours", "Inks are detected for you"],
+            ["3", "Download", "PSD with spot channels, 1-bit TIFFs"],
+          ].map(([n, title, sub]) => (
+            <li key={n} className="flex items-center gap-3 rounded-xl px-3 py-2">
+              <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-surface text-xs font-semibold text-ink-secondary">
+                {n}
+              </span>
+              <span className="min-w-0">
+                <span className="block font-medium text-ink">{title}</span>
+                <span className="block text-xs text-muted">{sub}</span>
+              </span>
+            </li>
+          ))}
+        </ol>
+      </section>
 
-                      <div className="space-y-5">
-                        <Card>
-                          <CardHeader
-                            title="Awaiting Review"
-                            description="Jobs currently queued in Needs Review."
-                            actions={
-                              <Badge variant={countNeedsReview > 0 ? "warning" : "neutral"}>
-                                {countNeedsReview}
-                              </Badge>
-                            }
-                          />
-                          <CardContent compact>
-                            {summary.awaiting_review_jobs.length === 0 ? (
-                              <p className="text-sm text-muted">
-                                No jobs are waiting for approval right now.
-                              </p>
-                            ) : (
-                              <ul className="divide-y divide-border-subtle">
-                                {summary.awaiting_review_jobs.map((job) => (
-                                  <li key={job.id} className="py-2.5 first:pt-0 last:pb-0">
-                                    <Link
-                                      href={`/jobs/${job.id}`}
-                                      className="block text-sm font-medium text-ink hover:text-accent-text hover:underline"
-                                    >
-                                      <TruncatedText text={job.name} />
-                                    </Link>
-                                    <p className="mt-0.5 text-xs text-muted">
-                                      {job.project_name} ·{" "}
-                                      {job.assigned_to?.full_name ?? "Unassigned"}
-                                    </p>
-                                  </li>
-                                ))}
-                              </ul>
-                            )}
-                          </CardContent>
-                        </Card>
-
-                        <Card>
-                          <CardHeader
-                            title="Recent Projects"
-                            actions={
-                              <ButtonLink href="/projects" size="sm" variant="ghost">
-                                All ({summary.counts.total_projects})
-                              </ButtonLink>
-                            }
-                          />
-                          <CardContent compact>
-                            <ul className="divide-y divide-border-subtle">
-                              {summary.recent_projects.map((proj: ProjectSummary) => {
-                                const st = PROJECT_STATUS_META[proj.status];
-                                return (
-                                  <li
-                                    key={proj.id}
-                                    className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
-                                  >
-                                    <div className="min-w-0 flex-1">
-                                      <Link
-                                        href={`/projects/${proj.id}`}
-                                        className="block text-sm font-medium text-ink hover:text-accent-text hover:underline"
-                                      >
-                                        <TruncatedText text={proj.name} />
-                                      </Link>
-                                      <p className="text-xs text-muted">
-                                        {proj.job_count} job{proj.job_count === 1 ? "" : "s"}
-                                        {proj.customer_reference
-                                          ? ` · ${proj.customer_reference}`
-                                          : ""}
-                                      </p>
-                                    </div>
-                                    <Badge variant={st.variant}>{st.label}</Badge>
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          </CardContent>
-                        </Card>
-                      </div>
-                    </div>
-                  ),
-                },
-                {
-                  id: "activity",
-                  label: "Recent Activity",
-                  badge: <Badge variant="neutral">{summary.recent_activity.length}</Badge>,
-                  content: (
-                    <Card>
-                      <CardHeader
-                        title="Workspace Activity Log"
-                        description="Audited project creation, edits, job status updates, and archive actions."
-                      />
-                      <CardContent>
-                        <ActivityTimeline events={summary.recent_activity} />
-                      </CardContent>
-                    </Card>
-                  ),
-                },
-                {
-                  id: "permissions",
-                  label: "Role & Access",
-                  badge: <Badge variant="accent">{activeOrganization?.role_name}</Badge>,
-                  content: (
-                    <Card>
-                      <CardHeader
-                        title="Active Role Capabilities"
-                        description="Server-enforced permissions currently granted to your session."
-                      />
-                      <CardContent className="flex flex-wrap gap-1.5">
-                        {(activeOrganization?.permissions ?? []).map((perm) => (
-                          <Badge key={perm} variant="neutral" monospace>
-                            {perm}
-                          </Badge>
-                        ))}
-                      </CardContent>
-                    </Card>
-                  ),
-                },
-              ]}
-            />
+      <section aria-labelledby="recent-heading" className="space-y-4">
+        <div className="flex items-end justify-between gap-3">
+          <h2 id="recent-heading" className="text-lg font-semibold tracking-tight text-ink">
+            Recent designs
+          </h2>
+          {total > 0 && (
+            <Link
+              href="/designs"
+              className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-medium text-accent-text hover:underline"
+            >
+              View all {total}
+              <ArrowRightIcon className="h-3.5 w-3.5" />
+            </Link>
           )}
-        </>
-      )}
-
-      {orgId && (
-        <ProjectFormDialog
-          open={createOpen}
-          onClose={() => setCreateOpen(false)}
-          organizationId={orgId}
-          onSaved={(saved) => {
-            router.push(`/projects/${saved.id}`);
-          }}
-        />
-      )}
+        </div>
+        {recentError ? (
+          <ErrorState
+            compact
+            title="Couldn't load your designs"
+            message={recentError}
+            onRetry={() => void loadRecent()}
+          />
+        ) : recent === null ? (
+          <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-4">
+            {Array.from({ length: 4 }, (_, i) => (
+              <DesignCardSkeleton key={i} />
+            ))}
+          </div>
+        ) : recent.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-border px-6 py-10 text-center text-sm text-muted">
+            Your designs will appear here.
+          </p>
+        ) : (
+          <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-4">
+            {orgId &&
+              recent.map((job) => <DesignCard key={job.id} organizationId={orgId} job={job} />)}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
 
 export default function DashboardPage() {
   return (
-    <ProtectedGate requiredPermission="org:dashboard:view">
-      <DashboardContent />
+    <ProtectedGate requiredPermission="project:view">
+      <StudioHome />
     </ProtectedGate>
   );
 }

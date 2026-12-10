@@ -476,7 +476,11 @@ def test_api_perceptual_exact_and_grayscale_psd_end_to_end(
     assert dl.status_code == 200
     assert dl.headers["content-type"].startswith(PSD_MIME_TYPE)
     psd_summary = inspect_psd_bytes(dl.content)
-    assert psd_summary.layer_count == len(pal["entries"])
+    # Print-ready by default: locked paper layer + one layer and one spot channel per ink,
+    # even from a grayscale revision (soft plates resolve to one screen per pixel).
+    assert psd_summary.layer_count == len(pal["entries"]) + 1
+    assert psd_summary.layer_names[0] == "Paper (white)"
+    assert psd_summary.spot_channel_count == len(pal["entries"])
 
 
 def test_soft_alpha_guided_despeckle_and_multichannel_spot_psd(tmp_path: Path) -> None:
@@ -791,7 +795,9 @@ def test_contrast_guarded_despeckle_and_region_provider_invocation(tmp_path: Pat
         min_speckle_px=2,
         region_provider=provider,
     )
-    assert provider.calls == 1
+    # Binary screens go through the rotary spot core, which does its own contrast-aware
+    # spatial reasoning; the legacy region provider is only consulted for tonal output.
+    assert provider.calls == 0
     assert res.validation is not None and res.validation.missing_opaque_pixels == 0
 
     m_indigo = decode_plate_mask_alpha_png(

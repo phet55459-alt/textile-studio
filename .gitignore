@@ -4,8 +4,10 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Environment & secrets
+# Environment & secrets (any .env variant, e.g. .env.production; only the template is kept)
 .env
+.env.*
+!.env.example
 .env.local
 .env.*.local
 *.pem

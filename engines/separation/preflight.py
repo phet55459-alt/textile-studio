@@ -11,9 +11,11 @@ from engines.separation.engine import (
     SeparationEngineError,
     decode_plate_mask_alpha_png,
 )
+from engines.separation.resolution import working_scale
+from engines.separation.rotary import analyze_repeat_seams, screen_circumference_fit
 
 PREFLIGHT_ALGORITHM_NAME = "textile_studio_structural_preflight"
-PREFLIGHT_ALGORITHM_VERSION = "1.0.0"
+PREFLIGHT_ALGORITHM_VERSION = "1.1.0"
 
 PreflightSeverity = Literal["pass", "warning", "error"]
 _HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -79,6 +81,9 @@ class PreflightEvaluationInput:
     flag_tiny_speckles: bool = True
     mask_representation: Literal["binary", "grayscale"] = "binary"
     soft_alpha_core_threshold: int = 16
+    # Rotary production checks
+    check_repeat_seams: bool = False
+    screen_circumference_mm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -237,9 +242,7 @@ def _check_palette_and_sync(data: PreflightEvaluationInput) -> list[PreflightChe
             )
         ]
 
-    invalid_hex_plates = [
-        p for p in data.plates if not _HEX_RE.match(p.colour_hex or "")
-    ]
+    invalid_hex_plates = [p for p in data.plates if not _HEX_RE.match(p.colour_hex or "")]
     if invalid_hex_plates:
         for plate in invalid_hex_plates:
             results.append(
@@ -317,10 +320,18 @@ def _check_plates_geometry_and_content(
     total_tiny_speckles = 0
     total_fringe_dust = 0
 
+    scale = _working_scale(data)
+    # Specks are judged by printed size. Below about 2 px at 300 dpi (~0.12 mm across) a
+    # rotary screen cannot hold a dot, so source pixels count at their real resolution
+    # (embedded DPI, else the preflight or production DPI) times the working scale. A 72 dpi
+    # file rebuilt at 3x prints its 1-2 px details at 0.35-0.7 mm: dots, not dust.
+    src_dpi = float(data.embedded_dpi_x or data.target_dpi or 300.0)
+    speck_area_px = 2.0 * (src_dpi * scale / 300.0) ** 2
+    speck_hits: list[tuple[str, int, str]] = []
     if (
         data.source_width is not None
         and data.source_height is not None
-        and (data.source_width != expected_w or data.source_height != expected_h)
+        and working_scale(expected_w, expected_h, data.source_width, data.source_height) is None
     ):
         dim_errors += 1
         checks.append(
@@ -389,9 +400,7 @@ def _check_plates_geometry_and_content(
             eff_alphas[plate.plate_id] = eff_u8
             if plate.is_visible and np.any(raw_m > 0):
                 cur_f = (
-                    raw_f
-                    if raw_f is not None
-                    else (raw_m.astype(np.float32) / np.float32(255.0))
+                    raw_f if raw_f is not None else (raw_m.astype(np.float32) / np.float32(255.0))
                 )
                 remain *= np.float32(1.0) - cur_f
                 has_occ = True
@@ -526,57 +535,43 @@ def _check_plates_geometry_and_content(
                 total_fringe_dust += fringe_tiny
                 if core_tiny >= 25:
                     speckle_plates += 1
-                    fringe_note = (
-                        f" ({fringe_tiny} faint anti-aliased fringe dust islands below opacity "
-                        f"{core_thresh}/255 ignored as soft edges)"
-                        if fringe_tiny > 0
-                        else ""
-                    )
-                    checks.append(
-                        PreflightCheckResult(
-                            check_id="PF-SPECKLE-001",
-                            severity="warning",
-                            message=(
-                                f"Plate '{plate.name}' contains {core_tiny} print-blocking "
-                                f"1-2 px ink islands (alpha >= {core_thresh}/255){fringe_note}."
-                            ),
-                            affected_asset=f"plate:{plate.name}",
-                            plate_id=plate.plate_id,
-                            suggested_action=(
-                                "Re-run separation with higher Speckle Cleanup (e.g., 4-8 px) "
-                                "or inspect small noise islands in the Plate Editor if unwanted."
-                            ),
-                            blocks_export=False,
-                        )
-                    )
+                    speck_hits.append((plate.name, core_tiny, plate.plate_id))
             else:
                 mask_u8 = (mask_alpha > 0).astype(np.uint8)
                 num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
                     mask_u8, connectivity=8
                 )
-                if num_labels > 1:
+                if num_labels > 1 and speck_area_px >= 1.0:
                     areas = stats[1:, cv2.CC_STAT_AREA]
-                    tiny_count = int(np.count_nonzero(areas <= 2))
+                    tiny_count = int(np.count_nonzero(areas <= speck_area_px))
                     total_tiny_speckles += tiny_count
                     if tiny_count >= 25:
                         speckle_plates += 1
-                        checks.append(
-                            PreflightCheckResult(
-                                check_id="PF-SPECKLE-001",
-                                severity="warning",
-                                message=(
-                                    f"Plate '{plate.name}' contains {tiny_count} tiny isolated "
-                                    "1-2 px regions."
-                                ),
-                                affected_asset=f"plate:{plate.name}",
-                                plate_id=plate.plate_id,
-                                suggested_action=(
-                                    "Re-run with Speckle Cleanup (2-8 px) or inspect small "
-                                    "noise islands in the Plate Editor if unwanted."
-                                ),
-                                blocks_export=False,
-                            )
-                        )
+                        speck_hits.append((plate.name, tiny_count, plate.plate_id))
+
+    if speck_hits:
+        speck_hits.sort(key=lambda hit: -hit[1])
+        listed = ", ".join(f"{name} ({count:,})" for name, count, _pid in speck_hits[:5])
+        if len(speck_hits) > 5:
+            listed += f" and {len(speck_hits) - 5} more"
+        many = len(speck_hits) != 1
+        checks.append(
+            PreflightCheckResult(
+                check_id="PF-SPECKLE-001",
+                severity="warning",
+                message=(
+                    f"Specks too small to engrave (under about 0.12 mm) on "
+                    f"{len(speck_hits)} screen{'s' if many else ''}: {listed}."
+                ),
+                affected_asset="plates" if many else f"plate:{speck_hits[0][0]}",
+                plate_id=None if many else speck_hits[0][2],
+                suggested_action=(
+                    "Remove them in Retouch screens with Clean specks, or set Smallest "
+                    "detail kept to Clean and separate again."
+                ),
+                blocks_export=False,
+            )
+        )
 
     if dim_errors == 0:
         checks.append(
@@ -614,6 +609,165 @@ def _check_plates_geometry_and_content(
     }
 
 
+def _check_rotary_production(
+    data: PreflightEvaluationInput,
+) -> tuple[list[PreflightCheckResult], dict[str, Any]]:
+    """Screen overlap, repeat-seam continuity and screen circumference fit."""
+    checks: list[PreflightCheckResult] = []
+    stats: dict[str, Any] = {}
+    w, h = data.canvas_width, data.canvas_height
+    plates = [p for p in data.plates if p.is_visible and p.mask_png_bytes]
+    if not plates or w is None or h is None or w <= 0 or h <= 0:
+        return checks, stats
+
+    labels = np.full((h, w), -1, dtype=np.int16)
+    cover = np.zeros((h, w), dtype=np.uint8)
+    for idx, plate in enumerate(sorted(plates, key=lambda p: p.sort_order)):
+        try:
+            assert plate.mask_png_bytes is not None
+            m = decode_plate_mask_alpha_png(
+                plate.mask_png_bytes, expected_width=w, expected_height=h
+            )
+        except SeparationEngineError:
+            return checks, stats  # geometry problems are reported by the plate checks
+        ink = m > 127
+        labels[ink] = idx
+        np.add(cover, ink, out=cover, casting="unsafe")
+        del m, ink
+
+    if data.mask_representation == "binary":
+        overlap_px = int(np.count_nonzero(cover > 1))
+        stats["overlap_pixels"] = overlap_px
+        if overlap_px > 0:
+            pct = overlap_px * 100.0 / float(w * h)
+            checks.append(
+                PreflightCheckResult(
+                    check_id="PF-OVERLAP-001",
+                    severity="warning",
+                    message=(
+                        f"{overlap_px:,} px ({pct:.3f}%) are covered by more than one screen in "
+                        "the saved separation. Unless intended, these print as double ink."
+                    ),
+                    affected_asset="plates",
+                    suggested_action=(
+                        "Remove the overlap in the Plate Editor. Use the export trapping option "
+                        "for registration overlap instead of editing it into the screens."
+                    ),
+                    blocks_export=False,
+                )
+            )
+        else:
+            checks.append(
+                PreflightCheckResult(
+                    check_id="PF-OVERLAP-001",
+                    severity="pass",
+                    message="Every pixel is carried by at most one screen (clean knock-out).",
+                    affected_asset="plates",
+                    suggested_action=None,
+                    blocks_export=False,
+                )
+            )
+    del cover
+
+    if data.check_repeat_seams:
+        seam = analyze_repeat_seams(labels)
+        stats["repeat"] = {
+            "detected_mode": seam.detected_mode,
+            "horizontal_mismatch": seam.horizontal_mismatch,
+            "half_drop_mismatch": seam.half_drop_mismatch,
+            "vertical_mismatch": seam.vertical_mismatch,
+            "tolerance": seam.tolerance,
+        }
+        if seam.detected_mode == "none":
+            checks.append(
+                PreflightCheckResult(
+                    check_id="PF-REPEAT-001",
+                    severity="warning",
+                    message=(
+                        "The artwork edges do not join as a repeat (left/right mismatch "
+                        f"{seam.horizontal_mismatch:.0%} straight, {seam.half_drop_mismatch:.0%} "
+                        f"half-drop; top/bottom {seam.vertical_mismatch:.0%}). A visible seam "
+                        "will print at every repeat."
+                    ),
+                    affected_asset="plates",
+                    suggested_action=(
+                        "Supply exactly one repeat tile (crop to the repeat) or correct the "
+                        "seam. Ignore this for placement prints."
+                    ),
+                    blocks_export=False,
+                )
+            )
+        else:
+            label = "straight" if seam.detected_mode == "straight" else "half-drop"
+            checks.append(
+                PreflightCheckResult(
+                    check_id="PF-REPEAT-001",
+                    severity="pass",
+                    message=f"Screens tile seamlessly as a {label} repeat.",
+                    affected_asset="plates",
+                    suggested_action=None,
+                    blocks_export=False,
+                )
+            )
+    del labels
+
+    if data.screen_circumference_mm:
+        dpi_y = (
+            data.embedded_dpi_y * _working_scale(data) if data.embedded_dpi_y else data.target_dpi
+        )
+        if not dpi_y:
+            checks.append(
+                PreflightCheckResult(
+                    check_id="PF-SCREEN-001",
+                    severity="warning",
+                    message=(
+                        f"Cannot check the fit on a {data.screen_circumference_mm:.0f} mm screen: "
+                        "the artwork has no DPI, so its physical repeat size is unknown."
+                    ),
+                    affected_asset="source_artwork",
+                    suggested_action="Embed the production DPI in the artwork or set a target DPI.",
+                    blocks_export=False,
+                )
+            )
+        else:
+            fit = screen_circumference_fit(h, float(dpi_y), float(data.screen_circumference_mm))
+            stats["screen_fit"] = {
+                "repeat_height_mm": fit.repeat_height_mm,
+                "circumference_mm": fit.circumference_mm,
+                "repeats_per_screen": fit.repeats_per_screen,
+                "error_mm": fit.error_mm,
+            }
+            total_mm = fit.repeat_height_mm * fit.repeats_per_screen
+            verdict = "fits" if fit.fits else f"off by {fit.error_mm:.2f} mm per revolution"
+            checks.append(
+                PreflightCheckResult(
+                    check_id="PF-SCREEN-001",
+                    severity="pass" if fit.fits else "warning",
+                    message=(
+                        f"Vertical repeat {fit.repeat_height_mm:.2f} mm x "
+                        f"{fit.repeats_per_screen} = {total_mm:.2f} mm on a "
+                        f"{fit.circumference_mm:.0f} mm screen ({verdict})."
+                    ),
+                    affected_asset="source_artwork",
+                    suggested_action=(
+                        None
+                        if fit.fits
+                        else "Rescale the repeat height to circumference / n or use another screen."
+                    ),
+                    blocks_export=False,
+                )
+            )
+    return checks, stats
+
+
+def _working_scale(data: PreflightEvaluationInput) -> int:
+    """Screens may be rebuilt at a whole multiple of the source resolution (1 if not)."""
+    return (
+        working_scale(data.canvas_width, data.canvas_height, data.source_width, data.source_height)
+        or 1
+    )
+
+
 def _check_optional_target_dpi(data: PreflightEvaluationInput) -> list[PreflightCheckResult]:
     if data.target_dpi is None or data.target_dpi <= 0:
         dpi_desc = (
@@ -648,15 +802,17 @@ def _check_optional_target_dpi(data: PreflightEvaluationInput) -> list[Preflight
             )
         ]
 
-    min_dpi = min(float(data.embedded_dpi_x), float(data.embedded_dpi_y))
+    k = _working_scale(data)
+    min_dpi = min(float(data.embedded_dpi_x), float(data.embedded_dpi_y)) * k
+    rebuilt = f", screens rebuilt at {k}x = {min_dpi:.0f} DPI" if k > 1 else ""
     if min_dpi + 0.5 < target:
         return [
             PreflightCheckResult(
                 check_id="PF-DPI-001",
                 severity="error" if data.strict_dpi_blocking else "warning",
                 message=(
-                    f"Embedded artwork DPI ({data.embedded_dpi_x:.0f}x{data.embedded_dpi_y:.0f}) "
-                    f"is below configured target ({target:.0f} DPI)."
+                    f"Embedded artwork DPI ({data.embedded_dpi_x:.0f}x{data.embedded_dpi_y:.0f}"
+                    f"{rebuilt}) is below configured target ({target:.0f} DPI)."
                 ),
                 affected_asset="source_artwork",
                 suggested_action=f"Provide artwork at least {target:.0f} DPI for target output.",
@@ -669,8 +825,8 @@ def _check_optional_target_dpi(data: PreflightEvaluationInput) -> list[Preflight
             check_id="PF-DPI-001",
             severity="pass",
             message=(
-                f"Embedded DPI ({data.embedded_dpi_x:.0f}x{data.embedded_dpi_y:.0f}) meets "
-                f"configured target ({target:.0f} DPI)."
+                f"Embedded DPI ({data.embedded_dpi_x:.0f}x{data.embedded_dpi_y:.0f}{rebuilt}) "
+                f"meets configured target ({target:.0f} DPI)."
             ),
             affected_asset="source_artwork",
             suggested_action=None,
@@ -688,6 +844,8 @@ def evaluate_revision_preflight(data: PreflightEvaluationInput) -> PreflightEval
     checks.extend(_check_palette_and_sync(data))
     plate_checks, plate_stats = _check_plates_geometry_and_content(data)
     checks.extend(plate_checks)
+    rotary_checks, rotary_stats = _check_rotary_production(data)
+    checks.extend(rotary_checks)
     checks.extend(_check_optional_target_dpi(data))
 
     error_count = sum(1 for item in checks if item.severity == "error")
@@ -718,5 +876,6 @@ def evaluate_revision_preflight(data: PreflightEvaluationInput) -> PreflightEval
             "total_tiny_speckles": plate_stats["total_tiny_speckles"],
             "total_fringe_dust": plate_stats["total_fringe_dust"],
             "target_dpi": data.target_dpi,
+            "rotary": rotary_stats,
         },
     )

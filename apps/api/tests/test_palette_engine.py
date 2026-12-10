@@ -4,16 +4,16 @@ import io
 from pathlib import Path
 
 import pytest
-from PIL import Image
-
 from engines.palette import (
     EXACT_ALGORITHM_NAME,
     EXACT_ALGORITHM_VERSION,
     QUANTIZED_ALGORITHM_NAME,
     QUANTIZED_ALGORITHM_VERSION,
+    QUANTIZED_REFINED_ALGORITHM_VERSION,
     PaletteEngineError,
     analyze_image_bytes,
 )
+from PIL import Image
 
 
 def _encode_png(image: Image.Image, *, dpi: tuple[int, int] | None = (150, 150)) -> bytes:
@@ -131,7 +131,12 @@ def test_quantized_gradient_is_deterministic_and_honours_target_count() -> None:
     assert first == second
     assert first.mode == "quantized"
     assert first.algorithm_name == QUANTIZED_ALGORITHM_NAME
-    assert first.algorithm_version == QUANTIZED_ALGORITHM_VERSION
+    # Quantized palettes now carry one ink-refinement step (ADR-016); opting out restores 2.0.0.
+    assert first.algorithm_version == QUANTIZED_REFINED_ALGORITHM_VERSION
+    plain = analyze_image_bytes(
+        gradient, mode="quantized", target_colour_count=6, refine_inks=False
+    )
+    assert plain.algorithm_version == QUANTIZED_ALGORITHM_VERSION
     assert first.target_colour_count == 6
     assert 2 <= len(first.entries) <= 6
     assert sum(entry.pixel_count for entry in first.entries) == first.metadata.analyzed_pixels
@@ -310,7 +315,9 @@ def test_high_resolution_multi_colour_exact_rejected_and_quantized_fast() -> Non
     assert q_res.metadata.unique_colour_count > 50_000
     assert 4 <= len(q_res.entries) <= 12
     assert sum(e.pixel_count for e in q_res.entries) == q_res.metadata.analyzed_pixels
-    assert elapsed < 3.0
+    # Budget includes the ink-refinement separation pass (ADR-016; ~3.1 s measured on a
+    # 4-core laptop, of which ~1.3 s is refinement on this all-gradient worst case).
+    assert elapsed < 5.0
 
 
 def test_colour_identification_names_and_chromatic_accents_against_grey_background() -> None:
@@ -359,8 +366,6 @@ def test_anti_aliased_spot_graphic_auto_k_cmyk_loupe_film_svg_and_zip(tmp_path: 
     """
     import zipfile
 
-    from PIL import ImageDraw
-
     from engines.palette import (
         SwatchMatchRef,
         analyze_image_file,
@@ -371,6 +376,7 @@ def test_anti_aliased_spot_graphic_auto_k_cmyk_loupe_film_svg_and_zip(tmp_path: 
         render_plate_svg_from_file,
         sample_pixel_from_file,
     )
+    from PIL import ImageDraw
 
     hi = Image.new("RGB", (480, 480), (244, 241, 232))  # Warm Ivory ground
     draw = ImageDraw.Draw(hi)
@@ -457,7 +463,6 @@ def test_motif_saliency_and_border_backdrop_and_halftone_and_error_heatmap(
     generate CIEDE2000 error heatmaps, 45-degree AM halftones, and recounted totals cleanly.
     """
     import numpy as np
-
     from engines.palette import (
         SwatchMatchRef,
         analyze_image_file,
@@ -483,7 +488,7 @@ def test_motif_saliency_and_border_backdrop_and_halftone_and_error_heatmap(
     arr[96:112, 70:88] = [158, 27, 50]
 
     motif_path = tmp_path / "motif_garment.png"
-    Image.fromarray(arr, mode="RGB").save(motif_path, format="PNG")
+    Image.fromarray(arr.astype(np.uint8)).save(motif_path, format="PNG")
 
     res_nobg = analyze_image_file(
         motif_path,

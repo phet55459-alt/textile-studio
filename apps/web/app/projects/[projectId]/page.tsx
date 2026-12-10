@@ -31,6 +31,7 @@ import {
 } from "@/features/projects/formatters";
 import { JobFormDialog } from "@/features/projects/job-form-dialog";
 import { ProjectFormDialog } from "@/features/projects/project-form-dialog";
+import { useDocumentTitle } from "@/lib/use-document-title";
 import {
   ApiClientError,
   deleteProject,
@@ -53,6 +54,7 @@ function ProjectDetailContent() {
   const canDeleteProject = hasPermission("org:settings:manage");
 
   const [project, setProject] = useState<ProjectDetail | null>(null);
+  useDocumentTitle(project?.name ?? "Collection");
   const [activity, setActivity] = useState<ActivityEventItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -236,8 +238,8 @@ function ProjectDetailContent() {
         title={project.name}
         description={project.description ?? "No production brief recorded for this project yet."}
         breadcrumbs={[
-          { label: "Dashboard", href: "/dashboard" },
-          { label: "Projects", href: "/projects" },
+          { label: "Studio", href: "/dashboard" },
+          { label: "Collections", href: "/projects" },
           { label: project.name },
         ]}
         meta={

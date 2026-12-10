@@ -1018,6 +1018,7 @@ export function PlateInspector({
                       role="button"
                       tabIndex={0}
                       aria-label="Inspect exact pixel colour on source artwork"
+                      data-tip="Click a point to read its exact colour and the screen it belongs to. Drag to pan when zoomed in."
                       onPointerDown={handleCanvasPointerDown}
                       onPointerMove={handleCanvasPointerMove}
                       onPointerUp={handleCanvasPointerUp}

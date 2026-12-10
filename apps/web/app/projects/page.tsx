@@ -171,7 +171,7 @@ function ProjectsContent() {
   const columns: TableColumn<ProjectSummary>[] = [
     {
       key: "name",
-      header: "Project",
+      header: "Collection",
       render: (project) => (
         <div className="min-w-0 max-w-md">
           <Link
@@ -205,7 +205,7 @@ function ProjectsContent() {
     },
     {
       key: "jobs",
-      header: "Jobs",
+      header: "Designs",
       render: (project) => (
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <span className="font-medium tabular-nums text-ink">{project.job_count}</span>
@@ -296,9 +296,9 @@ function ProjectsContent() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Projects & Jobs"
-        description="Search, filter, sort, and manage textile artwork collections and their production jobs."
-        breadcrumbs={[{ label: "Dashboard", href: "/dashboard" }, { label: "Projects" }]}
+        title="Collections"
+        description="Optional folders for designs, by customer, season or range. Designs dropped in the Studio go to “My Designs”."
+        breadcrumbs={[{ label: "Studio", href: "/dashboard" }, { label: "Collections" }]}
         meta={
           data && (
             <Badge variant="neutral" monospace>
@@ -317,7 +317,7 @@ function ProjectsContent() {
                 setDialogOpen(true);
               }}
             >
-              New project
+              New collection
             </Button>
           ) : undefined
         }
@@ -335,7 +335,7 @@ function ProjectsContent() {
                 <Input
                   name="q"
                   type="search"
-                  label="Search projects"
+                  label="Search collections"
                   placeholder="Search name, buyer code, or description..."
                   autoCorrect="off"
                   autoCapitalize="none"

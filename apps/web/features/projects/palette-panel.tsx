@@ -145,7 +145,9 @@ export function PalettePanel({
   selectedModeRef.current = selectedMode;
   const [targetColours, setTargetColours] = useState<number>(12);
   const [extractionStrategy, setExtractionStrategy] = useState<ExtractionStrategy>("auto");
-  const [autoColourCount, setAutoColourCount] = useState<boolean>(false);
+  // Auto ink detection is the default: it finds outline / accent inks and drops blend
+  // artefacts, so most designs need no manual palette work.
+  const [autoColourCount, setAutoColourCount] = useState<boolean>(true);
   const [ignoreTransparent, setIgnoreTransparent] = useState<boolean>(true);
   const [ignoreBorderBackground, setIgnoreBorderBackground] = useState<boolean>(false);
   const [respectLocked, setRespectLocked] = useState<boolean>(true);
@@ -987,7 +989,7 @@ export function PalettePanel({
                     <div className="flex items-end">
                       <Checkbox
                         label="Auto-detect optimal ink count"
-                        description="Find true interior inks without over-splitting flat prints."
+                        description="Finds every ink the design needs (incl. thin outlines and accent dots) and drops anti-aliasing blends."
                         checked={autoColourCount}
                         disabled={!canAnalyze || isRunActive || submittingRun}
                         onChange={(e) => setAutoColourCount(e.target.checked)}
@@ -1480,6 +1482,7 @@ export function PalettePanel({
                               type="checkbox"
                               checked={isMergeChecked}
                               aria-label={`Select ${entry.display_name} for merge`}
+                              data-tip="Tick two or more inks, then merge them into one screen."
                               onChange={() => toggleMergeCheckbox(entry.id)}
                               className="ts-checkbox h-4 w-4 shrink-0"
                             />
@@ -1635,6 +1638,7 @@ export function PalettePanel({
                                   variant="ghost"
                                   size="sm"
                                   aria-label={`Remove ${entry.display_name}`}
+                                  data-tip={`Remove ${entry.display_name}. Its areas go to the nearest remaining ink when you separate.`}
                                   disabled={!canDeleteEntry || isBusy}
                                   onClick={() => setRemoveCandidate(entry)}
                                 >

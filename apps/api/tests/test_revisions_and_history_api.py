@@ -6,6 +6,12 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.config import Settings, get_settings
 from app.core.enums import AuditAction, AuthProvider, MembershipStatus, OrgRole, RevisionStatus
 from app.core.rate_limit import get_rate_limiter
@@ -15,11 +21,6 @@ from app.db.session import build_engine, build_session_factory, get_db
 from app.main import create_app
 from app.models import Base, Organization, OrganizationMembership, Revision, User
 from app.services.storage.backend import LocalStorageBackend
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from PIL import Image
-from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
 
 
 def _make_png_bytes(

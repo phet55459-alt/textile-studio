@@ -8,7 +8,7 @@ import { ErrorState } from "@/components/feedback/states";
 import { DotGrid, ShinyText, SpotlightCard } from "@/components/react-bits";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { CardContent, CardFooter, CardHeader } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { Input, PasswordInput } from "@/components/ui/input";
 import { useAuth } from "@/features/auth/auth-context";
 import { ApiClientError, getAuthConfig, register } from "@/services/api-client";
 
@@ -138,12 +138,11 @@ export default function RegisterPage() {
             onChange={(e) => setEmail(e.target.value)}
           />
 
-          <Input
+          <PasswordInput
             id="reg-password"
             name="password"
             label="Password"
             hint="Minimum 8 characters with uppercase, lowercase, numbers, or symbol."
-            type="password"
             autoComplete="new-password"
             minLength={8}
             required

@@ -222,7 +222,7 @@ def _extract_safe_embedded_metadata(image: Image.Image) -> dict[str, Any]:
         if len(png_text) >= 8:
             break
         cleaned = _sanitize_scalar(raw_val)
-        if isinstance(cleaned, str) and key.isascii() and len(key) <= 40:
+        if isinstance(cleaned, str) and isinstance(key, str) and key.isascii() and len(key) <= 40:
             png_text[key] = cleaned
     if png_text:
         extracted["container_text"] = png_text
@@ -381,11 +381,7 @@ def generate_thumbnail_png_bytes(
                         color_bands = color_bands.colourspace("srgb")
             elif str(color_bands.interpretation) not in ("srgb", "b-w"):
                 color_bands = color_bands.colourspace("srgb")
-            thumb = (
-                color_bands.bandjoin(alpha_band)
-                if alpha_band is not None
-                else color_bands
-            )
+            thumb = color_bands.bandjoin(alpha_band) if alpha_band is not None else color_bands
             return bytes(thumb.write_to_buffer(".png"))
     except Exception:
         pass

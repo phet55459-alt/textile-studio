@@ -13,6 +13,7 @@ import pyvips  # type: ignore[import-untyped]
 from numpy.typing import NDArray
 from PIL import Image, ImageCms, UnidentifiedImageError
 
+from engines.palette.ink_discovery import MAX_DISCOVERED_INKS
 from engines.palette.naming import assign_unique_swatch_names
 from engines.palette.quantizer import (
     StructuralRegionProvider,
@@ -29,6 +30,7 @@ EXACT_ALGORITHM_NAME = "deterministic_exact_histogram"
 EXACT_ALGORITHM_VERSION = "1.0.0"
 QUANTIZED_ALGORITHM_NAME = "deterministic_cielab_kmeans"
 QUANTIZED_ALGORITHM_VERSION = "2.0.0"
+QUANTIZED_REFINED_ALGORITHM_VERSION = "2.2.0-ink-discovery"
 
 DEFAULT_MAX_EXACT_COLOURS = 256
 DEFAULT_MIN_TARGET_COLOURS = 2
@@ -842,6 +844,130 @@ def _build_spatial_proxy(
     )
 
 
+_INK_REFINE_PROXY_PIXELS = 1_000_000
+_INK_REFINE_MAX_INKS = 63
+_INK_REFINE_MIN_SEPARATION_DE = 3.0
+# Screen interiors for refinement come from a full spot separation of the proxy (measured
+# best palette + screen accuracy). Setting this False uses only the confident-core stage:
+# ~2x faster, slightly less accurate (ground-truth mIoU 0.749 vs 0.756).
+_INK_REFINE_FULL_SEPARATION = True
+# Refinement only re-estimates ink colours from screen interiors, so the fine-line pass
+# (ADR-021) is skipped here. With it on, the ground-truth auto-palette benchmark scored
+# about the same or slightly worse (mIoU 0.800 vs 0.801, worst-screen IoU 0.489 vs 0.494),
+# and it cost 0.4 s on the 400x300 gradient worst case. The final separation keeps it.
+_INK_REFINE_THIN_RECOVERY = False
+_AUTO_OVERSEGMENT_FACTOR = 1.5
+
+
+def _refine_quantized_inks(
+    rgb: NDArray[np.uint8],
+    visible: NDArray[np.bool_],
+    clusters: list[tuple[tuple[int, int, int], int]],
+    locked_set: set[tuple[int, int, int]],
+    *,
+    chroma_subsampled: bool,
+    discover: bool = False,
+    target: int | None = None,
+) -> list[tuple[tuple[int, int, int], int]]:
+    """
+    Fit the palette to the artwork on a <=1 MP proxy with the rotary spot core.
+
+    1. EM step: separate, then re-estimate every unlocked ink from the eroded interior of
+       its own screen. Cluster centroids are pulled toward anti-aliasing blends, JPEG
+       chroma bleed and scan noise; screen interiors are the purest ink samples (palette
+       error on JPEG/scan input: mean dE 7.7 -> 4.4).
+    2. With `discover`, evidence-driven ink discovery (`engines.palette.ink_discovery`)
+       adds solid colours no ink explains and prunes blend / duplicate inks -- keeping
+       exactly `target` inks, or letting the count follow the evidence when None.
+    3. If the ink set changed, one more EM step on the new screens.
+    """
+    k_cnt = len(clusters)
+    if k_cnt < 2 or k_cnt > _INK_REFINE_MAX_INKS or not np.any(visible):
+        return clusters
+    from engines.palette.ink_discovery import discover_inks
+    from engines.separation.spot_separation import (
+        SpotSeparationParams,
+        confident_core_labels,
+        refine_inks_from_labels,
+        rgb_to_lab_f32,
+        separate_spot_colours,
+    )
+
+    h, w = rgb.shape[:2]
+    scale = min(1.0, math.sqrt(_INK_REFINE_PROXY_PIXELS / float(max(1, h * w))))
+    if scale < 1.0:
+        pw, ph = max(16, round(w * scale)), max(16, round(h * scale))
+        work = np.asarray(
+            cv2.resize(
+                sanitize_transparent_rgb(rgb, visible), (pw, ph), interpolation=cv2.INTER_AREA
+            ),
+            dtype=np.uint8,
+        )
+        vis = (
+            cv2.resize(visible.astype(np.uint8) * 255, (pw, ph), interpolation=cv2.INTER_AREA)
+            >= 128
+        )
+        # Area-downscaling by >=1.6x already averages the 2x2 chroma blocks away.
+        sub = chroma_subsampled and scale > 0.6
+    else:
+        work, vis, sub = rgb, visible, chroma_subsampled
+    if not np.any(vis):
+        return clusters
+    refine_params = SpotSeparationParams(thin_recovery=_INK_REFINE_THIN_RECOVERY)
+
+    def em_step(
+        inks: list[tuple[int, int, int]], labels: NDArray[np.int16] | None
+    ) -> list[tuple[int, int, int]]:
+        locked = [c in locked_set for c in inks]
+        if labels is None:
+            if _INK_REFINE_FULL_SEPARATION:
+                labels = separate_spot_colours(
+                    work, vis, inks, refine_params, chroma_subsampled=sub
+                ).labels
+            else:
+                labels = confident_core_labels(work, vis, inks, chroma_subsampled=sub)
+        refined = refine_inks_from_labels(work, labels, inks, locked=locked, chroma_subsampled=sub)
+        # Never let refinement merge two screens: revert any pair that collapsed together.
+        lab = rgb_to_lab_f32(np.asarray(refined, dtype=np.uint8).reshape(-1, 1, 3)).reshape(-1, 3)
+        dist = np.linalg.norm(lab[:, None, :] - lab[None, :, :], axis=2)
+        np.fill_diagonal(dist, np.inf)
+        collapsed = np.any(dist < _INK_REFINE_MIN_SEPARATION_DE, axis=1)
+        final = [inks[i] if collapsed[i] else refined[i] for i in range(len(inks))]
+        return final if len(set(final)) == len(inks) else inks
+
+    inks0 = [c for c, _ in clusters]
+    inks1 = em_step(inks0, None)
+    if not discover:
+        # Coverage stays the clustering's (it sums exactly to the analyzed pixels); the
+        # separation run reports the coverage each screen actually carries.
+        return [(inks1[i], clusters[i][1]) for i in range(k_cnt)]
+
+    found = discover_inks(
+        work,
+        vis,
+        inks1,
+        chroma_subsampled=sub,
+        target=target,
+        locked=locked_set,
+        max_inks=min(_INK_REFINE_MAX_INKS, MAX_DISCOVERED_INKS if target is None else 63),
+    )
+    if found.inks == inks1:
+        return [(inks1[i], clusters[i][1]) for i in range(k_cnt)]
+    inks2 = em_step(found.inks, found.labels)
+    total = sum(n for _, n in clusters)
+    cnt = np.bincount(
+        found.labels[found.labels >= 0].ravel(), minlength=len(inks2)
+    ).astype(np.float64)
+    shares = cnt / max(1.0, float(cnt.sum()))
+    counts = np.floor(shares * total).astype(np.int64)
+    # Hand rounding remainders to the largest shares so counts sum exactly to the total.
+    rem = int(total - counts.sum())
+    if rem > 0:
+        order = np.argsort(-(shares * total - counts))
+        counts[order[:rem]] += 1
+    return [(inks2[i], int(counts[i])) for i in range(len(inks2))]
+
+
 def _analyze_arrays(
     *,
     width: int,
@@ -866,6 +992,9 @@ def _analyze_arrays(
     ignore_border_background: bool = False,
     perceptual_grouping: bool = False,
     exact_grouping_max_plates: int = 32,
+    refine_inks: bool = True,
+    discover_inks: bool = True,
+    chroma_subsampled: bool = False,
 ) -> PaletteAnalysisResult:
     if width <= 0 or height <= 0:
         raise PaletteEngineError(
@@ -996,6 +1125,18 @@ def _analyze_arrays(
                 ),
                 locked_count=len(locked_rgbs),
             )
+            if refine_inks:
+                # Histogram estimates miss thin outline / accent inks on complex designs.
+                # Over-segment, then let ink discovery prune whatever does not earn a
+                # screen (measured: ink-count error 26 -> 6 on the ground-truth suite).
+                resolved_target = max(
+                    resolved_target,
+                    min(
+                        max_target_colours,
+                        MAX_DISCOVERED_INKS,
+                        round(_AUTO_OVERSEGMENT_FACTOR * resolved_target) + 2,
+                    ),
+                )
         else:
             resolved_target = (
                 target_colour_count if target_colour_count is not None else 12
@@ -1029,6 +1170,19 @@ def _analyze_arrays(
         )
         algorithm_name = QUANTIZED_ALGORITHM_NAME
         algorithm_version = QUANTIZED_ALGORITHM_VERSION
+        if refine_inks:
+            selected_clusters = _refine_quantized_inks(
+                rgb,
+                visible_mask if foreground_mask is None else (visible_mask & foreground_mask),
+                selected_clusters,
+                set(locked_rgbs),
+                chroma_subsampled=chroma_subsampled,
+                discover=discover_inks,
+                target=None if auto_colour_count else resolved_target,
+            )
+            if auto_colour_count:
+                resolved_target = len(selected_clusters)
+            algorithm_version = QUANTIZED_REFINED_ALGORITHM_VERSION
         resolved_strategy_label = effective_strategy
     else:
         raise PaletteEngineError(
@@ -1121,6 +1275,24 @@ def _analyze_arrays(
     )
 
 
+def _pil_chroma_subsampled(image: Image.Image) -> bool:
+    """True when a Pillow image was decoded from a 4:2:0 / 4:2:2 JPEG."""
+    try:
+        from PIL import JpegImagePlugin
+
+        return image.format == "JPEG" and int(JpegImagePlugin.get_sampling(image)) in (1, 2)
+    except Exception:
+        return False
+
+
+def _file_chroma_subsampled(source: Path | IO[bytes]) -> bool:
+    try:
+        with Image.open(source) as im:
+            return _pil_chroma_subsampled(im)
+    except Exception:
+        return False
+
+
 def analyze_image_object(
     image: Image.Image,
     *,
@@ -1138,6 +1310,8 @@ def analyze_image_object(
     ignore_border_background: bool = False,
     perceptual_grouping: bool = False,
     exact_grouping_max_plates: int = 32,
+    refine_inks: bool = True,
+    discover_inks: bool = True,
 ) -> PaletteAnalysisResult:
     """Analyze a Pillow image deterministically in Exact or Quantized mode."""
     width_raw, height_raw = image.size
@@ -1175,6 +1349,9 @@ def analyze_image_object(
         ignore_border_background=ignore_border_background,
         perceptual_grouping=perceptual_grouping,
         exact_grouping_max_plates=exact_grouping_max_plates,
+        refine_inks=refine_inks,
+        discover_inks=discover_inks,
+        chroma_subsampled=_pil_chroma_subsampled(image),
     )
 
 
@@ -1267,6 +1444,8 @@ def analyze_image_file(
     ignore_border_background: bool = False,
     perceptual_grouping: bool = False,
     exact_grouping_max_plates: int = 32,
+    refine_inks: bool = True,
+    discover_inks: bool = True,
 ) -> PaletteAnalysisResult:
     """Safely open an artwork file via pyvips + EXIF autorot + ICC normalization and analyze."""
     _, _, source_mode, has_alpha, dpi_x, dpi_y = _read_header_metadata_pillow(
@@ -1305,6 +1484,11 @@ def analyze_image_file(
         ignore_border_background=ignore_border_background,
         perceptual_grouping=perceptual_grouping,
         exact_grouping_max_plates=exact_grouping_max_plates,
+        refine_inks=refine_inks,
+        discover_inks=discover_inks,
+        chroma_subsampled=(
+            mode == "quantized" and refine_inks and _file_chroma_subsampled(file_path)
+        ),
     )
 
 
@@ -1325,6 +1509,8 @@ def analyze_image_bytes(
     ignore_border_background: bool = False,
     perceptual_grouping: bool = False,
     exact_grouping_max_plates: int = 32,
+    refine_inks: bool = True,
+    discover_inks: bool = True,
 ) -> PaletteAnalysisResult:
     """Analyze in-memory artwork image bytes via pyvips + EXIF autorot + ICC normalization."""
     _, _, source_mode, has_alpha, dpi_x, dpi_y = _read_header_metadata_pillow(
@@ -1368,4 +1554,9 @@ def analyze_image_bytes(
         ignore_border_background=ignore_border_background,
         perceptual_grouping=perceptual_grouping,
         exact_grouping_max_plates=exact_grouping_max_plates,
+        refine_inks=refine_inks,
+        discover_inks=discover_inks,
+        chroma_subsampled=(
+            mode == "quantized" and refine_inks and _file_chroma_subsampled(io.BytesIO(data))
+        ),
     )

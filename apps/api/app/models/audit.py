@@ -4,11 +4,11 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Uuid, func
+from sqlalchemy import ForeignKey, Index, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.enums import AuditAction, AuditActorType, AuditOutcome
-from app.db.base import Base, JSONDict, UUIDPrimaryKeyMixin, str_enum, utcnow
+from app.db.base import Base, JSONDict, UtcDateTime, UUIDPrimaryKeyMixin, str_enum, utcnow
 
 if TYPE_CHECKING:
     from app.models.identity import Organization, User
@@ -55,7 +55,7 @@ class AuditEvent(UUIDPrimaryKeyMixin, Base):
     request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONDict, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UtcDateTime(),
         nullable=False,
         default=utcnow,
         server_default=func.now(),

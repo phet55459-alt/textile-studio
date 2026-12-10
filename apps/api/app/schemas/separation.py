@@ -2,7 +2,7 @@
 
 import json
 import uuid
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -171,6 +171,13 @@ class EditOperationRead(EntityReadMixin):
     created_by_id: uuid.UUID | None = None
 
 
+ProcessingScale = Literal["auto", 1, 2, 3, 4]
+
+
+def _default_processing_scales() -> list[ProcessingScale]:
+    return ["auto", 1, 2, 3, 4]
+
+
 class SeparationConfigRead(BaseModel):
     """Configured Phase 8/9 separation engine & plate editor constraints."""
 
@@ -182,13 +189,15 @@ class SeparationConfigRead(BaseModel):
     supported_mask_representations: list[MaskRepresentation] = Field(
         default_factory=lambda: [MaskRepresentation.BINARY, MaskRepresentation.GRAYSCALE]
     )
-    supported_min_speckle_px: list[int] = Field(
-        default_factory=lambda: [0, 2, 4, 8]
-    )
-    default_min_speckle_px: int = 2
+    supported_min_speckle_px: list[int] = Field(default_factory=lambda: [0, 2, 4, 8, 16])
+    default_min_speckle_px: int = 4
     limits_provisional: bool = True
-    max_brush_size_px: int = 128
+    max_brush_size_px: int = 256
     max_morph_radius_px: int = 5
+    supported_processing_scales: list[ProcessingScale] = Field(
+        default_factory=_default_processing_scales
+    )
+    max_working_megapixels: float = 12.0
     enable_production_sensitive_ops: bool = False
     snapshot_interval: int = 5
 
@@ -203,6 +212,13 @@ class SeparationStartRequest(StrictInputSchema):
     tolerance_delta_e: float | None = Field(default=None, ge=0.0, le=100.0)
     ignore_transparent: bool | None = None
     alpha_threshold: int | None = Field(default=None, ge=1, le=255)
+    # Artwork cleanup & detail controls (rotary spot core). None = automatic per file.
+    denoise: Literal["auto", "off", "light", "medium", "strong"] | None = None
+    jpeg_repair: Literal["auto", "on", "off"] | None = None
+    smoothing: float | None = Field(default=None, ge=0.0, le=3.0)
+    detail_recovery: bool | None = None
+    # Working resolution of the screens: "auto" (rebuild web-size art at 2-4x), or 1-4.
+    processing_scale: Literal["auto"] | Annotated[int, Field(ge=1, le=4)] | None = None
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
 
 
@@ -248,6 +264,9 @@ class PlateEditApplyRequest(StrictInputSchema):
         "rename_plate",
         "update_swatch",
         "morphology",
+        "lasso",
+        "cleanup",
+        "smooth",
     ]
     parameters: dict[str, Any] = Field(default_factory=dict)
 

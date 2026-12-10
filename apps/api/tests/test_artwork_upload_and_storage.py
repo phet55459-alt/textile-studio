@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import uuid
 from collections.abc import Generator
 from pathlib import Path
 
@@ -9,10 +10,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.enums import (
+    AuditAction,
     AuthProvider,
     MembershipStatus,
     OrgRole,
@@ -22,7 +25,14 @@ from app.core.security import hash_password
 from app.db.seed import seed_role_catalog
 from app.db.session import build_engine, build_session_factory, get_db
 from app.main import create_app
-from app.models import Base, Organization, OrganizationMembership, User
+from app.models import (
+    ArtworkAsset,
+    AuditEvent,
+    Base,
+    Organization,
+    OrganizationMembership,
+    User,
+)
 from app.services.storage.backend import LocalStorageBackend
 from app.services.workspace import artwork_service
 
@@ -280,6 +290,49 @@ def test_valid_png_jpeg_upload_metadata_immutable_storage_and_preview(
     assert jpg_asset["mime_type"] == "image/jpeg"
     assert jpg_asset["has_alpha"] is False
     assert jpg_asset["embedded_dpi_x"] == pytest.approx(300.0, abs=1.0)
+
+    # A filename in Hindi with an en dash used to break the download header (500).
+    _, named_job_id = _create_project_and_job(designer, d_csrf, org_a_id, "Named Artwork")
+    named = "डिज़ाइन – final.png"
+    up_named = designer.post(
+        f"/api/v1/organizations/{org_a_id}/jobs/{named_job_id}/artwork",
+        files={"file": (named, png_data, "image/png")},
+        headers={"X-CSRF-Token": d_csrf},
+    )
+    assert up_named.status_code == 201, up_named.text
+    named_asset = up_named.json()["source_asset"]
+    named_dl = viewer.get(
+        f"/api/v1/organizations/{org_a_id}/jobs/{named_job_id}/assets/{named_asset['id']}/download"
+    )
+    assert named_dl.status_code == 200
+    assert named_dl.content == png_data
+    disposition = named_dl.headers["content-disposition"]
+    assert disposition.startswith('attachment; filename="final.png"')
+    assert "filename*=UTF-8''%E0%A4%A1" in disposition
+
+    # A stored file that went missing is a clean 404 (not "200 OK" and a broken transfer),
+    # and is not recorded as a successful download.
+    with _sf() as s:
+        stored = s.get(ArtworkAsset, uuid.UUID(named_asset["id"]))
+        assert stored is not None
+        (settings.local_storage_path / stored.storage_key).unlink()
+        logged_before = s.scalar(
+            select(func.count())
+            .select_from(AuditEvent)
+            .where(AuditEvent.action == AuditAction.ARTWORK_DOWNLOADED)
+        )
+    lost = viewer.get(
+        f"/api/v1/organizations/{org_a_id}/jobs/{named_job_id}/assets/{named_asset['id']}/download"
+    )
+    assert lost.status_code == 404
+    assert lost.json()["error"]["code"] == "ASSET_FILE_MISSING"
+    with _sf() as s:
+        logged_after = s.scalar(
+            select(func.count())
+            .select_from(AuditEvent)
+            .where(AuditEvent.action == AuditAction.ARTWORK_DOWNLOADED)
+        )
+    assert logged_after == logged_before
 
     # Confirm no staging temp files remain in .tmp
     tmp_dir = settings.local_storage_path / ".tmp"

@@ -8,7 +8,6 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
-    DateTime,
     Float,
     ForeignKey,
     ForeignKeyConstraint,
@@ -28,7 +27,14 @@ from app.core.enums import (
     ProcessingTaskType,
     RevisionStatus,
 )
-from app.db.base import Base, JSONDict, TimestampMixin, UUIDPrimaryKeyMixin, str_enum
+from app.db.base import (
+    Base,
+    JSONDict,
+    TimestampMixin,
+    UtcDateTime,
+    UUIDPrimaryKeyMixin,
+    str_enum,
+)
 
 if TYPE_CHECKING:
     from app.models.identity import User
@@ -97,7 +103,7 @@ class Revision(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
-    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
 
     job: Mapped["Job"] = relationship(
         back_populates="revisions",
@@ -214,8 +220,8 @@ class ProcessingRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
 
     job: Mapped["Job"] = relationship(
         back_populates="processing_runs",
@@ -293,7 +299,7 @@ class Palette(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     transparent_pixels: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     unique_colour_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
     confirmed_by_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

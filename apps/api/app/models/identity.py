@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     Boolean,
-    DateTime,
     ForeignKey,
     Index,
     String,
@@ -24,7 +23,14 @@ from app.core.enums import (
     OrgRole,
     PermissionCode,
 )
-from app.db.base import Base, JSONDict, TimestampMixin, UUIDPrimaryKeyMixin, str_enum
+from app.db.base import (
+    Base,
+    JSONDict,
+    TimestampMixin,
+    UtcDateTime,
+    UUIDPrimaryKeyMixin,
+    str_enum,
+)
 
 if TYPE_CHECKING:
     from app.models.audit import AuditEvent
@@ -212,10 +218,10 @@ class AuthSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         String(64), nullable=False, unique=True, index=True
     )
     csrf_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    access_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    refresh_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    access_expires_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False)
+    refresh_expires_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
@@ -262,8 +268,8 @@ class OrganizationInvitation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(UtcDateTime(), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
 
     organization: Mapped["Organization"] = relationship(foreign_keys=[organization_id])
     role: Mapped["Role"] = relationship(foreign_keys=[role_id])

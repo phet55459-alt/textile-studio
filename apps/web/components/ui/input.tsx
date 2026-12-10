@@ -1,11 +1,15 @@
+"use client";
+
 import {
   forwardRef,
   useId,
+  useState,
   type InputHTMLAttributes,
   type ReactNode,
   type TextareaHTMLAttributes,
 } from "react";
 
+import { EyeIcon, EyeOffIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
 
 export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
@@ -15,6 +19,8 @@ export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   error?: string | null;
   monospace?: boolean;
   wrapperClassName?: string;
+  /** A small control drawn inside the right edge of the field (e.g. show password). */
+  endAdornment?: ReactNode;
 }
 
 /** Accessible labeled text input linking hints and validation errors via aria-describedby. */
@@ -29,6 +35,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
     required,
     className,
     wrapperClassName,
+    endAdornment,
     "aria-describedby": ariaDescribedBy,
     ...props
   },
@@ -59,21 +66,27 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
         </p>
       )}
 
-      <input
-        ref={ref}
-        id={inputId}
-        required={required}
-        aria-invalid={error ? true : undefined}
-        aria-describedby={describedBy}
-        className={cn(
-          "block min-h-[44px] w-full rounded-md border bg-canvas/70 px-3 text-sm text-ink placeholder:text-muted/80",
-          "disabled:cursor-not-allowed disabled:bg-subtle disabled:text-muted",
-          error ? "border-status-dangerSolid" : "border-border focus:border-accent-text",
-          monospace && "font-mono",
-          className
+      <div className="relative">
+        <input
+          ref={ref}
+          id={inputId}
+          required={required}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={describedBy}
+          className={cn(
+            "block min-h-[44px] w-full rounded-md border bg-canvas/70 px-3 text-sm text-ink placeholder:text-muted/80",
+            "disabled:cursor-not-allowed disabled:bg-subtle disabled:text-muted",
+            error ? "border-status-dangerSolid" : "border-border focus:border-accent-text",
+            monospace && "font-mono",
+            endAdornment ? "pr-11" : null,
+            className
+          )}
+          {...props}
+        />
+        {endAdornment && (
+          <div className="absolute inset-y-0 right-1 flex items-center">{endAdornment}</div>
         )}
-        {...props}
-      />
+      </div>
 
       {error && (
         <p id={errorId} role="alert" className="text-xs font-medium text-status-dangerText">
@@ -81,6 +94,34 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
         </p>
       )}
     </div>
+  );
+});
+
+/** Password field with a show/hide toggle, so a typo can be checked before submitting. */
+export const PasswordInput = forwardRef<
+  HTMLInputElement,
+  Omit<InputProps, "type" | "endAdornment">
+>(function PasswordInput(props, ref) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <Input
+      ref={ref}
+      {...props}
+      type={visible ? "text" : "password"}
+      endAdornment={
+        <button
+          type="button"
+          onClick={() => setVisible((v) => !v)}
+          aria-label={visible ? "Hide password" : "Show password"}
+          aria-pressed={visible}
+          data-tip={visible ? "Hide the password" : "Show the password to check it"}
+          disabled={props.disabled}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted hover:bg-subtle hover:text-ink disabled:opacity-50"
+        >
+          {visible ? <EyeOffIcon className="h-4 w-4" /> : <EyeIcon className="h-4 w-4" />}
+        </button>
+      }
+    />
   );
 });
 

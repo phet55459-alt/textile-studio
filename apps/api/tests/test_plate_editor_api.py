@@ -578,3 +578,309 @@ def test_phase9_merge_split_discard_rbac_and_production_gate(
     )
     assert mapply.status_code == 200
     assert mapply.json()["operations"][0]["operation_type"] == "morphology"
+
+
+def test_rotary_tools_exclusive_paint_lasso_cleanup_bucket_lock_and_undo(
+    editor_env: dict[str, Any],
+) -> None:
+    """Exclusive tools keep one screen per pixel through the API, history and replay."""
+    client: TestClient = editor_env["client"]
+    org_id: str = editor_env["org1_id"]
+    _login(client, "prepress@edit.test")
+    job_id, _, base_set = _bootstrap_baseline_separation(client, org_id, name="Rotary Tools")
+    base_id = base_set["id"]
+    gold = next(p for p in base_set["plates"] if p["colour_hex"].upper() == "#B89A58")
+    root = f"/api/v1/organizations/{org_id}/jobs/{job_id}/separation-sets"
+
+    def masks(set_id: str, plates: list[dict[str, Any]]) -> dict[str, np.ndarray]:
+        return {
+            p["colour_hex"].upper(): _decode_mask_bytes(
+                client.get(f"{root}/{set_id}/plates/{p['id']}/mask").content
+            )
+            for p in plates
+        }
+
+    # Exclusive paint: gold stroke across the navy band moves pixels, never duplicates them
+    r = client.post(
+        f"{root}/{base_id}/edits",
+        json={
+            "plate_id": gold["id"],
+            "operation_type": "brush",
+            "parameters": {"size": 3, "points": [[3, 5], [10, 5]], "exclusive": True},
+        },
+    )
+    assert r.status_code == 200, r.text
+    draft = r.json()["separation_set"]
+    draft_id = draft["id"]
+    m = masks(draft_id, draft["plates"])
+    assert m["#B89A58"][5, 6] and not m["#18366F"][5, 6]
+    assert not np.any(m["#B89A58"] & m["#18366F"])
+
+    d_navy = next(p for p in draft["plates"] if p["colour_hex"].upper() == "#18366F")
+    d_gold = next(p for p in draft["plates"] if p["colour_hex"].upper() == "#B89A58")
+
+    # Lasso back to navy over the same area
+    r = client.post(
+        f"{root}/{draft_id}/edits",
+        json={
+            "plate_id": d_navy["id"],
+            "operation_type": "lasso",
+            "parameters": {"points": [[2, 3], [11, 3], [11, 7], [2, 7]], "mode": "add"},
+        },
+    )
+    assert r.status_code == 200, r.text
+    m = masks(draft_id, r.json()["separation_set"]["plates"])
+    assert m["#18366F"][5, 6] and not m["#B89A58"][5, 6]
+
+    # Lock navy, then a bucket fill from gold onto navy's region is refused
+    r = client.post(
+        f"{root}/{draft_id}/edits",
+        json={
+            "plate_id": d_navy["id"],
+            "operation_type": "update_swatch",
+            "parameters": {"locked": True},
+        },
+    )
+    assert r.status_code == 200, r.text
+    r = client.post(
+        f"{root}/{draft_id}/edits",
+        json={
+            "operation_type": "recolour_region",
+            "parameters": {"target_plate_id": d_gold["id"], "seed_x": 1, "seed_y": 1},
+        },
+    )
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "PLATE_LOCKED"
+
+    # Cleanup across all screens succeeds and is undoable
+    r = client.post(
+        f"{root}/{draft_id}/edits",
+        json={
+            "operation_type": "cleanup",
+            "parameters": {"scope": "all", "min_area_px": 4},
+        },
+    )
+    assert r.status_code == 200, r.text
+    hist = r.json()
+    assert hist["operations"][-1]["operation_type"] == "cleanup"
+    undo = client.post(f"{root}/{draft_id}/edits/undo")
+    assert undo.status_code == 200, undo.text
+    undo = client.post(f"{root}/{draft_id}/edits/undo")  # unlock
+    undo = client.post(f"{root}/{draft_id}/edits/undo")  # lasso
+    assert undo.status_code == 200, undo.text
+    m = masks(draft_id, undo.json()["separation_set"]["plates"])
+    assert m["#B89A58"][5, 6] and not m["#18366F"][5, 6]  # replayed exclusive paint state
+    assert not np.any(m["#B89A58"] & m["#18366F"])
+
+
+def test_line_weight_and_only_over_are_allowed_without_the_sensitive_ops_flag(
+    editor_env: dict[str, Any],
+) -> None:
+    """Exclusive thicken / thin and "only over" painting work through the API, fork and replay."""
+    client: TestClient = editor_env["client"]
+    org_id: str = editor_env["org1_id"]
+    _login(client, "prepress@edit.test")
+    job_id, _, base_set = _bootstrap_baseline_separation(client, org_id, name="Line Weight")
+    base_id = base_set["id"]
+    root = f"/api/v1/organizations/{org_id}/jobs/{job_id}/separation-sets"
+    navy = next(p for p in base_set["plates"] if p["colour_hex"].upper() == "#18366F")
+    gold = next(p for p in base_set["plates"] if p["colour_hex"].upper() == "#B89A58")
+
+    def masks(set_id: str, plates: list[dict[str, Any]]) -> dict[str, np.ndarray]:
+        return {
+            p["colour_hex"].upper(): _decode_mask_bytes(
+                client.get(f"{root}/{set_id}/plates/{p['id']}/mask").content
+            )
+            for p in plates
+        }
+
+    before = masks(base_id, base_set["plates"])
+    printed = np.zeros_like(before["#18366F"], dtype=bool)
+    for m in before.values():
+        printed |= m
+
+    # Free-standing morphology stays gated...
+    r = client.post(
+        f"{root}/{base_id}/edits",
+        json={
+            "plate_id": gold["id"],
+            "operation_type": "morphology",
+            "parameters": {"operation": "dilate", "radius_px": 1},
+        },
+    )
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "PRODUCTION_SENSITIVE_OP_DISABLED"
+
+    # ...but an exclusive thicken, limited to the navy border, is a normal retouch. It is the
+    # first edit, so the baseline plate id it names is carried over to the new draft.
+    r = client.post(
+        f"{root}/{base_id}/edits",
+        json={
+            "plate_id": gold["id"],
+            "operation_type": "morphology",
+            "parameters": {"exclusive": True, "amount_px": 1, "only_over_plate_id": navy["id"]},
+        },
+    )
+    assert r.status_code == 200, r.text
+    hist = r.json()
+    draft = hist["separation_set"]
+    assert draft["id"] != base_id
+    assert "Thickened" in hist["operations"][-1]["parameters_json"]["_summary"]
+    after = masks(draft["id"], draft["plates"])
+    gained = after["#B89A58"] & ~before["#B89A58"]
+    assert gained.any()
+    assert np.all(before["#18366F"][gained])  # taken only from navy
+    assert not np.any(after["#B89A58"] & after["#18366F"])
+    union = np.zeros_like(printed)
+    for m in after.values():
+        union |= m
+    assert np.array_equal(union, printed)  # no gap, nothing new printed
+
+    d_navy = next(p for p in draft["plates"] if p["colour_hex"].upper() == "#18366F")
+    d_gold = next(p for p in draft["plates"] if p["colour_hex"].upper() == "#B89A58")
+    # Painting gold "only over" gold itself is refused with a clear error.
+    r = client.post(
+        f"{root}/{draft['id']}/edits",
+        json={
+            "plate_id": d_gold["id"],
+            "operation_type": "brush",
+            "parameters": {
+                "points": [[1, 1], [20, 1]],
+                "size": 3,
+                "exclusive": True,
+                "only_over_plate_id": d_gold["id"],
+            },
+        },
+    )
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "ONLY_OVER_IS_TARGET"
+    # An unknown screen is refused instead of falling back to "any".
+    r = client.post(
+        f"{root}/{draft['id']}/edits",
+        json={
+            "plate_id": d_gold["id"],
+            "operation_type": "brush",
+            "parameters": {
+                "points": [[1, 1], [20, 1]],
+                "size": 3,
+                "exclusive": True,
+                "only_over_plate_id": "00000000-0000-0000-0000-000000000000",
+            },
+        },
+    )
+    assert r.status_code in (400, 404)
+
+    # Thin it back; then undo / redo replay the history with the remapped plate ids.
+    r = client.post(
+        f"{root}/{draft['id']}/edits",
+        json={
+            "plate_id": d_gold["id"],
+            "operation_type": "morphology",
+            "parameters": {"exclusive": True, "amount_px": -1, "only_over_plate_id": d_navy["id"]},
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert client.post(f"{root}/{draft['id']}/edits/undo").status_code == 200
+    redo = client.post(f"{root}/{draft['id']}/edits/redo")
+    assert redo.status_code == 200, redo.text
+    m = masks(draft["id"], redo.json()["separation_set"]["plates"])
+    assert not np.any(m["#B89A58"] & m["#18366F"])
+
+
+
+def test_smooth_edges_runs_without_the_sensitive_flag_replays_and_rejects_bad_parameters(
+    editor_env: dict[str, Any],
+) -> None:
+    """Smooth edges keeps an exact partition through the API and undo; bad input is a 400."""
+    client: TestClient = editor_env["client"]
+    org_id: str = editor_env["org1_id"]
+    _login(client, "prepress@edit.test")
+    job_id, _, base_set = _bootstrap_baseline_separation(client, org_id, name="Smooth Edges")
+    base_id = base_set["id"]
+    root = f"/api/v1/organizations/{org_id}/jobs/{job_id}/separation-sets"
+    gold = next(p for p in base_set["plates"] if p["colour_hex"].upper() == "#B89A58")
+
+    def masks(set_id: str, plates: list[dict[str, Any]]) -> dict[str, np.ndarray]:
+        return {
+            p["colour_hex"].upper(): _decode_mask_bytes(
+                client.get(f"{root}/{set_id}/plates/{p['id']}/mask").content
+            )
+            for p in plates
+        }
+
+    before = masks(base_id, base_set["plates"])
+
+    # A jagged dab first, so smoothing has steps to remove.
+    r = client.post(
+        f"{root}/{base_id}/edits",
+        json={
+            "plate_id": gold["id"],
+            "operation_type": "brush",
+            "parameters": {
+                "size": 1,
+                "points": [[4, 6], [5, 6], [5, 7], [6, 7]],
+                "exclusive": True,
+            },
+        },
+    )
+    assert r.status_code == 200, r.text
+    draft = r.json()["separation_set"]
+    draft_id = draft["id"]
+    d_gold = next(p for p in draft["plates"] if p["colour_hex"].upper() == "#B89A58")
+    jagged = masks(draft_id, draft["plates"])
+
+    for params in (
+        {"strength": "strong"},
+        {"strength": 99},
+        {"strength": 1.0, "size": "big", "points": [[3, 3]]},
+        {"strength": 1.0, "points": [["a", 1]]},
+    ):
+        bad = client.post(
+            f"{root}/{draft_id}/edits",
+            json={"plate_id": d_gold["id"], "operation_type": "smooth", "parameters": params},
+        )
+        assert bad.status_code == 400, (params, bad.text)
+        assert bad.json()["error"]["code"] in {
+            "INVALID_SMOOTH_STRENGTH",
+            "INVALID_EDIT_PARAMETERS",
+            "INVALID_POINT",
+            "INVALID_STROKE",
+        }, bad.text
+
+    # Older operations with a required setting missing or mistyped are a 400 too, never a 500.
+    for op_type, params in (
+        ("recolour_region", {"seed_y": 2}),
+        ("recolour_region", {"seed_x": "left", "seed_y": 2}),
+        ("fill", {"min_area_px": "all"}),
+    ):
+        bad = client.post(
+            f"{root}/{draft_id}/edits",
+            json={"plate_id": d_gold["id"], "operation_type": op_type, "parameters": params},
+        )
+        assert bad.status_code == 400, (op_type, params, bad.text)
+
+    r = client.post(
+        f"{root}/{draft_id}/edits",
+        json={
+            "operation_type": "smooth",
+            "parameters": {"scope": "all", "strength": 1.0, "keep_fine_detail": False},
+        },
+    )
+    assert r.status_code == 200, r.text
+    hist = r.json()
+    op = hist["operations"][-1]
+    assert op["operation_type"] == "smooth"
+    assert "Smoothed edges of all screens:" in op["parameters_json"]["_summary"]
+    smoothed = masks(draft_id, hist["separation_set"]["plates"])
+    stack = np.stack(list(smoothed.values())).astype(np.int32)
+    assert int(stack.sum(axis=0).max()) <= 1  # one screen per pixel
+    printed_before = np.stack(list(jagged.values())).any(axis=0)
+    printed_after = stack.any(axis=0)
+    assert int(np.sum(printed_before != printed_after)) <= 0.05 * printed_before.size
+
+    undo = client.post(f"{root}/{draft_id}/edits/undo")
+    assert undo.status_code == 200, undo.text
+    replayed = masks(draft_id, undo.json()["separation_set"]["plates"])
+    for hex_, m in jagged.items():
+        assert np.array_equal(replayed[hex_], m), hex_
+    assert set(before) == set(replayed)

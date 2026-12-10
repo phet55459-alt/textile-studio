@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
-    DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -25,7 +24,14 @@ from app.core.enums import (
     PreflightStatus,
     ProcessingStatus,
 )
-from app.db.base import Base, JSONDict, TimestampMixin, UUIDPrimaryKeyMixin, str_enum
+from app.db.base import (
+    Base,
+    JSONDict,
+    TimestampMixin,
+    UtcDateTime,
+    UUIDPrimaryKeyMixin,
+    str_enum,
+)
 
 if TYPE_CHECKING:
     from app.models.identity import User
@@ -184,7 +190,7 @@ class Export(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
 
     job: Mapped["Job"] = relationship(
         back_populates="exports",
@@ -246,7 +252,7 @@ class Approval(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default=ApprovalDecision.PENDING,
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(UtcDateTime(), nullable=True)
 
     revision: Mapped["Revision"] = relationship(
         back_populates="approvals",

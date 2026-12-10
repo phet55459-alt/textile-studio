@@ -2,11 +2,14 @@
 
 import hashlib
 import logging
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
+import numpy as np
+from engines.palette.analyzer import load_normalized_srgb_from_file
 from engines.separation import SeparationEngineError, SpotChannelMode
 from engines.separation.exporter import (
     EXPORT_ENGINE_NAME,
@@ -16,7 +19,14 @@ from engines.separation.exporter import (
     build_validated_revision_export,
     get_export_format_capabilities,
 )
+from engines.separation.resolution import ASSUMED_SOURCE_DPI, working_scale
+from engines.separation.rotary import TiffCompression, TiffPolarity
+from engines.separation.spot_separation import (
+    detect_chroma_subsampling,
+    restore_subsampled_chroma,
+)
 from fastapi import BackgroundTasks
+from numpy.typing import NDArray
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
@@ -56,6 +66,7 @@ from app.schemas.quality import (
     ExportDownloadLinkRead,
     ExportFormatCapabilityRead,
     ExportRead,
+    ExportResolutionInputsRead,
     JobExportStateRead,
 )
 from app.services.audit import record_audit_event
@@ -65,6 +76,13 @@ from app.services.tasks.reconciliation import reconcile_stale_tasks
 from app.services.workspace.preflight_service import list_job_preflight_reports
 
 logger = logging.getLogger(__name__)
+
+
+def _export_stale_timeout(settings: Settings | None) -> int:
+    """Seconds without a heartbeat after which a queued / running export counts as lost."""
+    if settings is None:
+        return 600
+    return max(1, min(settings.stale_task_timeout_seconds, settings.export_stale_after_seconds))
 
 
 def _get_scoped_job(db: Session, *, organization_id: uuid.UUID, job_id: uuid.UUID) -> Job:
@@ -109,9 +127,7 @@ def _serialize_export(exp: Export) -> ExportRead:
     rev = getattr(exp, "revision", None)
     cfg = dict(exp.settings_json or {})
     raw_deliverable = cfg.get("deliverable")
-    deliverable_meta: dict[str, Any] = (
-        raw_deliverable if isinstance(raw_deliverable, dict) else {}
-    )
+    deliverable_meta: dict[str, Any] = raw_deliverable if isinstance(raw_deliverable, dict) else {}
 
     return ExportRead(
         id=exp.id,
@@ -225,13 +241,12 @@ def _validate_export_preconditions(
     settings: Settings | None = None,
     include_psd_layered: bool = False,
     include_psd_multichannel: bool = False,
+    include_tiff_screens: bool = False,
 ) -> tuple[SeparationSet, PreflightReport]:
     """Enforce format capability, immutable saved revision, and revision preflight gate."""
     enable_psd = settings.enable_psd_export if settings is not None else True
-    enable_psd_mc = (
-        settings.enable_psd_multichannel_export if settings is not None else True
-    )
-    enable_tiff = settings.enable_tiff_export if settings is not None else False
+    enable_psd_mc = settings.enable_psd_multichannel_export if settings is not None else True
+    enable_tiff = settings.enable_tiff_export if settings is not None else True
     caps = {
         c.format_key: c
         for c in get_export_format_capabilities(
@@ -264,6 +279,14 @@ def _validate_export_preconditions(
             message=(
                 caps["psd_multichannel"].disabled_reason
                 or "Multichannel spot-channel PSD export is not currently enabled."
+            ),
+        )
+    if include_tiff_screens and not caps["tiff_plates"].enabled:
+        raise BadRequestError(
+            code="UNSUPPORTED_EXPORT_FORMAT",
+            message=(
+                caps["tiff_plates"].disabled_reason
+                or "TIFF screen export is not currently enabled."
             ),
         )
 
@@ -372,7 +395,7 @@ def get_job_export_state(
     reconcile_stale_tasks(
         db,
         organization_id=tenant.organization.id,
-        timeout_seconds=settings.stale_task_timeout_seconds if settings is not None else 1800,
+        timeout_seconds=_export_stale_timeout(settings),
         job_id=job.id,
         task_type=ProcessingTaskType.BUILD_EXPORT,
     )
@@ -394,10 +417,9 @@ def get_job_export_state(
         )
         .order_by(SeparationSet.updated_at.desc())
     )
-    active_rev = (
-        next((r for r in revisions if active_sep and r.id == active_sep.revision_id), None)
-        or (revisions[0] if revisions else None)
-    )
+    active_rev = next(
+        (r for r in revisions if active_sep and r.id == active_sep.revision_id), None
+    ) or (revisions[0] if revisions else None)
     is_draft, has_unsaved = (
         _compute_revision_draft_flags(active_rev, active_sep)
         if active_rev is not None
@@ -435,7 +457,7 @@ def get_job_export_state(
             enable_psd_multichannel_export=(
                 settings.enable_psd_multichannel_export if settings is not None else True
             ),
-            enable_tiff_export=settings.enable_tiff_export if settings is not None else False,
+            enable_tiff_export=settings.enable_tiff_export if settings is not None else True,
         )
     ]
 
@@ -450,6 +472,40 @@ def get_job_export_state(
         preflight_reports=preflight_reports,
         capabilities=capabilities,
         exports=[_serialize_export(item) for item in exports],
+        resolution_inputs=_resolution_inputs(
+            next((r for r in revisions if r.id == target_rev_id), None), settings
+        ),
+    )
+
+
+def _resolution_inputs(
+    revision: Revision | None, settings: Settings | None
+) -> ExportResolutionInputsRead | None:
+    """The numbers an export of `revision` sizes its output from (see the schema)."""
+    if revision is None:
+        return None
+    sep_set = max(revision.separation_sets, key=lambda s: s.created_at, default=None)
+    if sep_set is None or sep_set.canvas_width <= 0 or sep_set.canvas_height <= 0:
+        return None
+    src = revision.source_asset
+    scale = working_scale(
+        sep_set.canvas_width,
+        sep_set.canvas_height,
+        src.width if src is not None else None,
+        src.height if src is not None else None,
+    )
+    return ExportResolutionInputsRead(
+        revision_id=revision.id,
+        canvas_width=sep_set.canvas_width,
+        canvas_height=sep_set.canvas_height,
+        source_pixel_scale=float(scale or 1),
+        embedded_dpi_x=src.embedded_dpi_x if src is not None else None,
+        embedded_dpi_y=src.embedded_dpi_y if src is not None else None,
+        assumed_source_dpi=ASSUMED_SOURCE_DPI,
+        max_output_megapixels=(
+            settings.export_max_output_megapixels if settings is not None else 200.0
+        ),
+        default_output_dpi=(settings.export_default_output_dpi if settings is not None else 300.0),
     )
 
 
@@ -496,6 +552,47 @@ def _store_export_asset(
     db.add(asset)
     db.flush()
     return asset
+
+
+def _coerce_dpi(raw: Any) -> float | None:
+    try:
+        value = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    return value if value is not None and value > 0 else None
+
+
+def _load_resampling_guide(
+    storage: PrivateStorageBackend,
+    src_asset: ArtworkAsset | None,
+    *,
+    canvas_width: int,
+    canvas_height: int,
+) -> NDArray[np.uint8] | None:
+    """
+    Decode the source artwork so resampled screen edges follow its anti-aliasing.
+
+    Optional: any failure (missing file, other size, decode error) falls back to smooth
+    label resampling without guidance.
+    """
+    if src_asset is None or not src_asset.storage_key:
+        return None
+    try:
+        with storage.open_local_copy(src_asset.storage_key) as local_path:
+            _w, _h, rgb, _alpha = load_normalized_srgb_from_file(
+                local_path, error_context="export resampling"
+            )
+            if rgb.shape[:2] != (canvas_height, canvas_width):
+                return None
+            if detect_chroma_subsampling(local_path):
+                rgb = restore_subsampled_chroma(rgb)
+            return np.ascontiguousarray(rgb, dtype=np.uint8)
+    except Exception:
+        logger.warning(
+            "Source artwork unavailable for guided export resampling; using smooth resampling.",
+            exc_info=True,
+        )
+        return None
 
 
 def _cleanup_created_keys(storage: PrivateStorageBackend, keys: list[str]) -> None:
@@ -610,6 +707,32 @@ def execute_export_run(
             spot_channel_mode: SpotChannelMode = (
                 "rgb_plus_spot" if raw_spot_mode == "rgb_plus_spot" else "multichannel"
             )
+            raw_tiff_comp = str(cfg.get("tiff_compression", "group4"))
+            tiff_compression: TiffCompression = (
+                "lzw"
+                if raw_tiff_comp == "lzw"
+                else ("none" if raw_tiff_comp == "none" else "group4")
+            )
+            raw_polarity = str(cfg.get("tiff_polarity", "ink_black"))
+            tiff_polarity: TiffPolarity = (
+                "ink_white" if raw_polarity == "ink_white" else "ink_black"
+            )
+            # A stored None means "native resolution"; exports created before output
+            # resolution existed get the server default.
+            output_dpi = _coerce_dpi(
+                cfg["output_dpi"] if "output_dpi" in cfg else settings.export_default_output_dpi
+            )
+            source_dpi_override = _coerce_dpi(cfg.get("source_dpi_override"))
+            guide_rgb = (
+                _load_resampling_guide(
+                    storage,
+                    src_asset,
+                    canvas_width=sep_set.canvas_width,
+                    canvas_height=sep_set.canvas_height,
+                )
+                if output_dpi is not None
+                else None
+            )
             req_data = RevisionExportRequestData(
                 job_id=str(job.id),
                 project_name=project_name,
@@ -636,16 +759,51 @@ def execute_export_run(
                 include_psd_layered=bool(cfg.get("include_psd_layered", False)),
                 include_psd_multichannel=bool(cfg.get("include_psd_multichannel", False)),
                 psd_include_background=bool(cfg.get("psd_include_background", False)),
+                psd_spot_channels=bool(cfg.get("psd_spot_channels", False)),
                 psd_spot_solidity=int(cfg.get("psd_spot_solidity", 85)),
                 psd_spot_channel_mode=spot_channel_mode,
+                psd_soft_layer_edges=bool(cfg.get("psd_soft_layer_edges", True)),
+                include_tiff_screens=bool(cfg.get("include_tiff_screens", False)),
+                tiff_compression=tiff_compression,
+                tiff_polarity=tiff_polarity,
+                trap_px=max(0, min(16, int(cfg.get("trap_px", 0) or 0))),
                 include_json_manifest=bool(cfg.get("include_json_manifest", True)),
                 include_csv_manifest=bool(cfg.get("include_csv_manifest", True)),
                 include_zip_bundle=bool(cfg.get("include_zip_bundle", True)),
                 enable_psd_export=settings.enable_psd_export,
                 enable_psd_multichannel_export=settings.enable_psd_multichannel_export,
+                enable_tiff_export=settings.enable_tiff_export,
+                output_dpi=output_dpi,
+                source_dpi_override=source_dpi_override,
+                max_output_megapixels=settings.export_max_output_megapixels,
+                guide_rgb=guide_rgb,
+                source_pixel_scale=float(
+                    working_scale(
+                        sep_set.canvas_width,
+                        sep_set.canvas_height,
+                        src_asset.width if src_asset is not None else None,
+                        src_asset.height if src_asset is not None else None,
+                    )
+                    or 1
+                ),
             )
 
-            bundle = build_validated_revision_export(req_data)
+            # Real progress for long print-size exports: the engine's share of the work maps
+            # onto 50..85 %, written at most every 2 s. Each write also refreshes the run's
+            # updated_at, the heartbeat that tells a live export from an orphaned one.
+            last_write = [0.0]
+
+            def _on_progress(stage: str, fraction: float) -> None:
+                now = time.monotonic()
+                pct = 50 + int(round(fraction * 35))
+                if now - last_write[0] < 2.0 and pct < 85:
+                    return
+                last_write[0] = now
+                run.progress_percent = max(run.progress_percent or 0, min(85, pct))
+                run.progress_stage = stage[:64]
+                db.commit()
+
+            bundle = build_validated_revision_export(req_data, progress=_on_progress)
 
             run.progress_percent = 85
             run.progress_stage = "storing_private_deliverables"
@@ -839,6 +997,18 @@ def _enqueue_export_record(
     return _serialize_export(refreshed)
 
 
+_IGNORED_FOR_DEDUPE = frozenset({"retry_count", "deliverable", "retry_of_export_id"})
+
+
+def _same_export_settings(a: dict[str, Any] | None, b: dict[str, Any]) -> bool:
+    """Whether two exports of one revision would produce the same files."""
+
+    def strip(d: dict[str, Any] | None) -> dict[str, Any]:
+        return {k: v for k, v in (d or {}).items() if k not in _IGNORED_FOR_DEDUPE}
+
+    return strip(a) == strip(b)
+
+
 def create_revision_export(
     db: Session,
     *,
@@ -892,6 +1062,7 @@ def create_revision_export(
         settings=settings,
         include_psd_layered=payload.include_psd_layered,
         include_psd_multichannel=payload.include_psd_multichannel,
+        include_tiff_screens=payload.include_tiff_screens,
     )
 
     export_settings: dict[str, Any] = {
@@ -900,14 +1071,56 @@ def create_revision_export(
         "include_composite": payload.include_composite,
         "include_psd_layered": payload.include_psd_layered,
         "psd_include_background": payload.psd_include_background,
+        "psd_spot_channels": payload.psd_spot_channels,
         "include_psd_multichannel": payload.include_psd_multichannel,
         "psd_spot_solidity": payload.psd_spot_solidity,
         "psd_spot_channel_mode": payload.psd_spot_channel_mode,
+        "psd_soft_layer_edges": payload.psd_soft_layer_edges,
+        "include_tiff_screens": payload.include_tiff_screens,
+        "tiff_compression": payload.tiff_compression,
+        "tiff_polarity": payload.tiff_polarity,
+        "trap_px": payload.trap_px,
+        "output_dpi": (
+            None
+            if payload.native_resolution
+            else (payload.output_dpi or settings.export_default_output_dpi)
+        ),
+        "source_dpi_override": payload.source_dpi_override,
         "include_json_manifest": payload.include_json_manifest,
         "include_csv_manifest": payload.include_csv_manifest,
         "include_zip_bundle": payload.include_zip_bundle,
         "retry_count": 0,
     }
+
+    # The same file already being made (a double click, or a second tab): hand back that
+    # export instead of rendering it twice. Lost runs are failed first, so they never block.
+    reconcile_stale_tasks(
+        db,
+        organization_id=tenant.organization.id,
+        timeout_seconds=_export_stale_timeout(settings),
+        job_id=job.id,
+        task_type=ProcessingTaskType.BUILD_EXPORT,
+    )
+    in_flight = db.scalars(
+        select(Export)
+        .options(
+            selectinload(Export.processing_run),
+            selectinload(Export.package_asset),
+            selectinload(Export.revision),
+        )
+        .where(
+            Export.organization_id == tenant.organization.id,
+            Export.job_id == job.id,
+            Export.revision_id == revision.id,
+            Export.export_format == payload.export_format,
+            Export.status.in_([ProcessingStatus.QUEUED, ProcessingStatus.RUNNING]),
+        )
+        .order_by(Export.created_at.desc())
+    ).all()
+    for other in in_flight:
+        if _same_export_settings(other.settings_json, export_settings):
+            return _serialize_export(other)
+
     return _enqueue_export_record(
         db,
         tenant=tenant,
@@ -938,7 +1151,7 @@ def get_export_detail(
     reconcile_stale_tasks(
         db,
         organization_id=tenant.organization.id,
-        timeout_seconds=settings.stale_task_timeout_seconds if settings is not None else 1800,
+        timeout_seconds=_export_stale_timeout(settings),
         task_type=ProcessingTaskType.BUILD_EXPORT,
     )
     exp = db.scalar(
@@ -969,7 +1182,7 @@ def retry_failed_export(
     reconcile_stale_tasks(
         db,
         organization_id=tenant.organization.id,
-        timeout_seconds=settings.stale_task_timeout_seconds,
+        timeout_seconds=_export_stale_timeout(settings),
         task_type=ProcessingTaskType.BUILD_EXPORT,
     )
     failed_exp = db.scalar(
@@ -1194,6 +1407,8 @@ def resolve_authorized_export_download(
             message="Authentication or valid signed download link is required.",
         )
 
+    # Opened before the success is recorded: a lost file is a 404, not a logged download.
+    chunks = storage.iter_chunks(asset.storage_key)
     record_audit_event(
         db,
         organization_id=organization_id,
@@ -1213,5 +1428,4 @@ def resolve_authorized_export_download(
     db.commit()
 
     safe_filename = asset.original_filename.replace('"', "").replace("\r", "").replace("\n", "")
-    chunks = storage.iter_chunks(asset.storage_key)
     return chunks, asset.mime_type, safe_filename, asset.file_size_bytes

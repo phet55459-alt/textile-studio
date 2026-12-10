@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Literal
 
+from engines.palette import count_unique_colours_file
 from fastapi import UploadFile
 from PIL import Image
 from sqlalchemy import select
@@ -38,7 +39,6 @@ from app.services.workspace.artwork_inspector import (
 )
 from app.services.workspace.projects_service import serialize_job_detail
 from app.services.workspace.revisions_service import allocate_next_revision
-from engines.palette import count_unique_colours_file
 
 _UPLOAD_CHUNK_BYTES = 65_536
 
@@ -555,7 +555,10 @@ def prepare_asset_download(
                 job_id=job_id,
                 asset_id=asset.preview_asset_id,
             )
-    else:
+
+    # Opened before the download is recorded: a lost file is a 404, not a logged download.
+    stream = storage.iter_chunks(target_asset.storage_key)
+    if variant != "preview":
         record_audit_event(
             db,
             organization_id=tenant.organization.id,
@@ -572,7 +575,6 @@ def prepare_asset_download(
         )
         db.commit()
 
-    stream = storage.iter_chunks(target_asset.storage_key)
     safe_download_name = (
         target_asset.original_filename.replace('"', "")
         .replace("\r", "")

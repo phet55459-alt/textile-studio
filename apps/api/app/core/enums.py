@@ -269,6 +269,9 @@ class EditOperationType(StrEnum):
     UPDATE_SWATCH = "update_swatch"
     VISIBILITY_CHANGE = "visibility_change"
     MORPHOLOGY = "morphology"
+    LASSO = "lasso"
+    CLEANUP = "cleanup"
+    SMOOTH = "smooth"
 
 
 class PreflightStatus(StrEnum):
