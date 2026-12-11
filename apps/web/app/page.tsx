@@ -90,7 +90,7 @@ export default function HomePage() {
                 env: {appEnv}
               </Badge>
               <Badge variant="neutral" monospace>
-                api: {apiBaseUrl}
+                api: {apiBaseUrl || "/api/v1 (proxy)"}
               </Badge>
             </div>
           </div>
