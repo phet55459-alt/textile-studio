@@ -113,6 +113,8 @@ class Settings(BaseSettings):
     # Exports write a progress heartbeat every few seconds while they run: one silent for
     # this long was lost (e.g. the server restarted) and is failed so it can be redone.
     export_stale_after_seconds: int = Field(default=600, ge=60, le=86400)
+    # Optional cap on simultaneous FastAPI BackgroundTasks (0 = unlimited; set 1 on 1 GB VMs).
+    max_concurrent_background_tasks: int = Field(default=0, ge=0, le=32)
 
     # Phase 15 Deployment, Proxy, Monitoring & Temp Cleanup settings
     trusted_hosts: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["*"])

@@ -1,6 +1,7 @@
 """Private asset storage backends with streaming upload hashing and traversal guards."""
 
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -18,6 +19,32 @@ from app.core.enums import StorageBackendType
 from app.core.errors import NotFoundError, PayloadTooLargeError, ServiceUnavailableError
 
 _MISSING_MESSAGE = "Stored asset data was not found."
+
+
+def _is_missing_object_response(status_code: int, body: bytes) -> bool:
+    """Detect missing objects across standard 404 and Supabase Storage HTTP 400 JSON errors."""
+    if status_code == 404:
+        return True
+    if status_code != 400:
+        return False
+    text = body.decode("utf-8", errors="ignore").strip()
+    if not text:
+        return False
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        lowered = text.lower()
+        return "not_found" in lowered or "not found" in lowered
+    if isinstance(payload, dict):
+        status = payload.get("statusCode")
+        error = str(payload.get("error", "")).lower()
+        message = str(payload.get("message", "")).lower()
+        return (
+            status in (404, "404")
+            or error in {"not_found", "no_such_key"}
+            or "not found" in message
+        )
+    return False
 
 
 @dataclass(frozen=True)
@@ -271,8 +298,14 @@ class SupabaseS3StorageBackend:
             )
 
     def read_bytes(self, storage_key: str) -> bytes:
-        resp = httpx.get(self._object_url(storage_key), headers=self._headers(), timeout=60.0)
-        if resp.status_code == 404:
+        try:
+            resp = httpx.get(self._object_url(storage_key), headers=self._headers(), timeout=60.0)
+        except httpx.HTTPError as exc:
+            raise ServiceUnavailableError(
+                code="STORAGE_READ_FAILED",
+                message="Unable to retrieve asset from private object storage.",
+            ) from exc
+        if _is_missing_object_response(resp.status_code, resp.content):
             raise NotFoundError(code="ASSET_FILE_MISSING", message=_MISSING_MESSAGE)
         if resp.status_code >= 400:
             raise ServiceUnavailableError(
@@ -298,9 +331,10 @@ class SupabaseS3StorageBackend:
             ) from exc
         if resp.status_code >= 400:
             status = resp.status_code
+            body = resp.read() if status == 400 else b""
             resp.close()
             client.close()
-            if status == 404:
+            if _is_missing_object_response(status, body):
                 raise NotFoundError(code="ASSET_FILE_MISSING", message=_MISSING_MESSAGE)
             raise ServiceUnavailableError(
                 code="STORAGE_READ_FAILED",

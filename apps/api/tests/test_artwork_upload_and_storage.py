@@ -7,12 +7,6 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from PIL import Image
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, sessionmaker
-
 from app.core.config import Settings, get_settings
 from app.core.enums import (
     AuditAction,
@@ -35,6 +29,11 @@ from app.models import (
 )
 from app.services.storage.backend import LocalStorageBackend
 from app.services.workspace import artwork_service
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
 
 
 def _make_png_bytes(
@@ -659,3 +658,113 @@ def test_metadata_extraction_handles_missing_and_embedded_exif_tags_independentl
     )
     assert dl_jpeg.status_code == 200
     assert dl_jpeg.content == raw_jpeg
+
+
+def test_supabase_storage_maps_400_not_found_and_404_to_missing_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import httpx
+    from app.core.errors import NotFoundError, ServiceUnavailableError
+    from app.services.storage.backend import SupabaseS3StorageBackend
+
+    settings = Settings(
+        storage_backend="s3",
+        supabase_url="https://project.supabase.co",
+        supabase_service_role_key="service-role-key",
+        object_storage_bucket="textile-studio-private",
+        local_storage_path=str(tmp_path),
+    )
+    backend = SupabaseS3StorageBackend(settings)
+    key = (
+        f"organizations/{uuid.uuid4()}/jobs/{uuid.uuid4()}/previews/{uuid.uuid4()}.png"
+    )
+
+    def _fake_get_400(url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"statusCode": "404", "error": "not_found", "message": "Object not found"},
+        )
+
+    monkeypatch.setattr(httpx, "get", _fake_get_400)
+    with pytest.raises(NotFoundError) as missing_exc:
+        backend.read_bytes(key)
+    assert missing_exc.value.code == "ASSET_FILE_MISSING"
+
+    def _fake_get_502(url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+        return httpx.Response(502, text="Bad Gateway")
+
+    monkeypatch.setattr(httpx, "get", _fake_get_502)
+    with pytest.raises(ServiceUnavailableError) as outage_exc:
+        backend.read_bytes(key)
+    assert outage_exc.value.code == "STORAGE_READ_FAILED"
+
+    def _fake_send_400(
+        self: httpx.Client, request: httpx.Request, *, stream: bool = False
+    ) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"statusCode": "404", "error": "not_found", "message": "Object not found"},
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.Client, "send", _fake_send_400)
+    with pytest.raises(NotFoundError) as stream_missing_exc:
+        backend.iter_chunks(key)
+    assert stream_missing_exc.value.code == "ASSET_FILE_MISSING"
+
+    def _fake_send_503(
+        self: httpx.Client, request: httpx.Request, *, stream: bool = False
+    ) -> httpx.Response:
+        return httpx.Response(503, text="Upstream outage", request=request)
+
+    monkeypatch.setattr(httpx.Client, "send", _fake_send_503)
+    with pytest.raises(ServiceUnavailableError) as stream_outage_exc:
+        backend.iter_chunks(key)
+    assert stream_outage_exc.value.code == "STORAGE_READ_FAILED"
+
+
+def test_task_dispatcher_limits_concurrent_background_tasks(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from app.services.tasks.dispatcher import TaskDispatcher
+    from fastapi import BackgroundTasks
+
+    engine = build_engine(f"sqlite:///{(tmp_path / 'disp.db').as_posix()}")
+    settings = Settings(max_concurrent_background_tasks=1)
+    storage = LocalStorageBackend(tmp_path / "vault")
+    dispatcher = TaskDispatcher()
+
+    active = 0
+    peak_active = 0
+    guard = threading.Lock()
+    bg = BackgroundTasks()
+
+    def _runner(**_kwargs: object) -> None:
+        nonlocal active, peak_active
+        with guard:
+            active += 1
+            peak_active = max(peak_active, active)
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+
+    for _ in range(3):
+        dispatcher.dispatch_analysis_run(
+            bg,
+            _runner,
+            run_id=uuid.uuid4(),
+            db_bind=engine,
+            settings=settings,
+            storage=storage,
+        )
+
+    threads = [
+        threading.Thread(target=task.func, args=task.args, kwargs=task.kwargs)
+        for task in bg.tasks
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert peak_active == 1

@@ -109,6 +109,16 @@ export function AuthProvider({ children }: Readonly<{ children: ReactNode }>) {
   const signOut = useCallback(async () => {
     try {
       await logout();
+    } catch (error) {
+      // If the server session or CSRF cookie already expired, clear local auth state cleanly
+      // instead of raising an uncaught ApiClientError during sign-out navigation.
+      if (
+        error instanceof ApiClientError &&
+        (error.statusCode === 401 || error.statusCode === 403)
+      ) {
+        return;
+      }
+      throw error;
     } finally {
       clearAuthState(false);
     }

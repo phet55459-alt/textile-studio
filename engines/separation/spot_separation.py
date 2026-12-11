@@ -65,6 +65,15 @@ def _tile_workers() -> int:
     return max(1, min(MAX_TILE_WORKERS, os.cpu_count() or 1))
 
 
+def _tile_core() -> int:
+    raw = os.environ.get("SPOT_SEPARATION_TILE_SIZE", "").strip()
+    if raw.isdigit():
+        val = int(raw)
+        if 256 <= val <= 2048:
+            return val
+    return TILE_CORE
+
+
 @dataclass(frozen=True)
 class SpotSeparationParams:
     """User-facing controls for spot separation (all have production-safe defaults)."""
@@ -403,18 +412,23 @@ def _assign_tile(
     ink_de = np.sqrt(((ink_lab[:, None, :] - ink_lab[None, :, :]) ** 2).sum(axis=2))
 
     def blend_fit(
-        a: int, b: int, idx: NDArray[np.intp]
+        a: int,
+        b: int,
+        idx: NDArray[np.intp],
+        p01_arr: NDArray[np.float32] = p01,
+        jac_arr: NDArray[np.float32] = jac,
+        spread_arr: NDArray[np.float32] = spread,
     ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
         """(alpha toward a, residual dE incl. implausibility) of pixels idx on blend a<->b."""
         pa, pb = ink01[a], ink01[b]
         ab = pa - pb
         denom = max(float(ab @ ab), 1e-8)
-        pp = p01[idx]
+        pp = p01_arr[idx]
         alpha = np.clip(((pp - pb) @ ab) / denom, 0.0, 1.0).astype(np.float32)
         res = pp - (pb[None, :] + alpha[:, None] * ab[None, :])
-        de = np.linalg.norm(np.einsum("nij,nj->ni", jac[idx], res), axis=1)
+        de = np.linalg.norm(np.einsum("nij,nj->ni", jac_arr[idx], res), axis=1)
         expect = 0.55 * float(ink_de[a, b]) * np.maximum(alpha, 1.0 - alpha)
-        implaus = np.maximum(0.0, expect - spread[idx] - sigma)
+        implaus = np.maximum(0.0, expect - spread_arr[idx] - sigma)
         return alpha, (de + implaus).astype(np.float32)
 
     loc_eff = loc_bits | (~any_local)[:, None]
@@ -479,6 +493,22 @@ def _assign_tile(
     if m > 1 and n_u > 0:
         margin[uy, ux] = c_top[:, 1] - c_top[:, 0]
 
+    # Free dense feature/blend matrices no longer needed before Potts ICM and thin recovery.
+    del (
+        d_all,
+        p01,
+        jac,
+        spread,
+        loc_bits,
+        loc_eff,
+        near_mask,
+        any_local,
+        nolocal,
+        bp_cost,
+        c_top,
+        nearest,
+    )
+
     # --- contrast-sensitive Potts smoothing (ICM, checkerboard) --------------------------
     beta = 1.6 * float(params.smoothing) * max(1.0, 0.6 * sigma + 0.6)
     if beta > 0 and n_u > 0 and params.icm_iterations > 0:
@@ -518,6 +548,9 @@ def _assign_tile(
                 labels[sy, sx] = new_lab
             if changed == 0:
                 break
+        del w_stack, w_cols, parity
+
+    del cost, order, lab_u, lab
 
     # --- hairline / dot recovery ("ridge" pass) ------------------------------------------
     ridge = np.zeros((h, w), dtype=bool)
@@ -557,6 +590,8 @@ def _assign_tile(
             labels[ry, rx] = s[is_ridge]
             ridge[ry, rx] = True
             margin[ry, rx] = np.maximum(margin[ry, rx], 6.0)
+        del sec_map, frac_map, rc, sec, frac, ok
+    del bp_a, bp_b, bp_alpha, bp_res, uy, ux
 
     if params.thin_recovery and n_u > 0:
         _recover_thin_structures(
@@ -806,7 +841,9 @@ def _recover_thin_structures(
             best_de[gr[better]] = de_c[accept][better]
             best_ink[gr[better]] = li[accept][better].astype(np.int16)
             best_wl[gr[better]] = wl_c[accept][better]
+        del qa, qb, qa_pa, qb_pb, mix, e, e_i, m_i, d_len, cosang, top, jr_, j_r, j_u, u, r
 
+    del lin, p, jac
     hit = (best_ink >= 0) & (best_ink != labels[ys, xs])
     if not hit.any():
         return
@@ -1050,13 +1087,14 @@ def separate_spot_colours(
     margin = np.zeros((h, w), dtype=np.float32)
     ridge = np.zeros((h, w), dtype=bool)
     residual = np.zeros((h, w), dtype=np.float32)
-    n_ty = max(1, math.ceil(h / TILE_CORE))
-    n_tx = max(1, math.ceil(w / TILE_CORE))
+    tile_core = _tile_core()
+    n_ty = max(1, math.ceil(h / tile_core))
+    n_tx = max(1, math.ceil(w / tile_core))
     tiles: list[tuple[int, int, int, int, int, int, int, int]] = []
     for ty in range(n_ty):
         for tx in range(n_tx):
-            y0, x0 = ty * TILE_CORE, tx * TILE_CORE
-            y1, x1 = min(h, y0 + TILE_CORE), min(w, x0 + TILE_CORE)
+            y0, x0 = ty * tile_core, tx * tile_core
+            y1, x1 = min(h, y0 + tile_core), min(w, x0 + tile_core)
             py0, px0 = max(0, y0 - TILE_PAD), max(0, x0 - TILE_PAD)
             py1, px1 = min(h, y1 + TILE_PAD), min(w, x1 + TILE_PAD)
             tiles.append((y0, y1, x0, x1, py0, py1, px0, px1))

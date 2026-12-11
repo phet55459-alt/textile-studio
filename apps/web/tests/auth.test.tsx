@@ -265,4 +265,46 @@ describe("Phase 3 auth, protected routes, CSRF, and permission-aware UI tests", 
       expect(screen.getByRole("alert")).toHaveTextContent("Invalid email or password.");
     });
   });
+
+  it("clears state and redirects cleanly on signOut even when logout returns 401 expired", async () => {
+    document.cookie = "ts_csrf=csrf-token-xyz; path=/";
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/logout")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: { code: "SESSION_EXPIRED", message: "Your session has expired. Sign in again." },
+            }),
+            { status: 401, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(makeMeResponse({ roleKey: "owner_admin" })), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    });
+
+    render(
+      <AuthProvider>
+        <AppShell>
+          <div>Shell Ready</div>
+        </AppShell>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Shell Ready")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "User account menu" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Sign out/i }));
+
+    await waitFor(() => {
+      expect(mockReplace).toHaveBeenCalledWith("/login");
+    });
+  });
 });

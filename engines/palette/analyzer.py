@@ -1141,6 +1141,7 @@ def _analyze_arrays(
             resolved_target = (
                 target_colour_count if target_colour_count is not None else 12
             )
+        del photo_weights, spot_weights
 
         if resolved_target < min_target_colours or resolved_target > max_target_colours:
             raise PaletteEngineError(

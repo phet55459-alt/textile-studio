@@ -2154,6 +2154,7 @@ def generate_separation_plates_from_file(
             "source_width": int(w),
             "source_height": int(h),
         }
+        del spot
         if tolerance_delta_e is not None:
             ink_lab = srgb_to_lab(np.array(inks, dtype=np.uint8))
             vis_y, vis_x = np.nonzero(label_map >= 0)
