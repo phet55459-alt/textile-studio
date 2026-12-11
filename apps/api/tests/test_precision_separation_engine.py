@@ -838,7 +838,7 @@ def test_soft_alpha_and_speckle_boundary_edge_cases(tmp_path: Path) -> None:
                 mask_representation="grayscale",
                 min_speckle_px=bad_speckle,
             )
-        assert bad_exc.value.code == "INVALID_SEPARATION_CONFIG"
+        assert bad_exc.value.code == "INVALID_SPECKLE_CLEANUP"
 
     # 4x4 image cleanly skips 6x6 despeckle / 12x12 guided refine without crashing
     tiny_res = generate_separation_plates_from_file(
@@ -881,4 +881,6 @@ def test_soft_alpha_and_speckle_boundary_edge_cases(tmp_path: Path) -> None:
     )
     assert sum(p.pixel_count for p in oot_res.plates) == 0
     assert oot_res.validation is not None
-    assert oot_res.validation.missing_opaque_pixels == 144
+    assert oot_res.validation.opaque_source_pixels == 144
+    assert oot_res.validation.covered_opaque_pixels == 0
+    assert oot_res.validation.missing_opaque_pixels == 0
