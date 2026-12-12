@@ -47,6 +47,7 @@ from app.core.enums import (
     ProcessingTaskType,
 )
 from app.core.errors import (
+    AppError,
     BadRequestError,
     ConflictError,
     ForbiddenError,
@@ -872,12 +873,12 @@ def execute_export_run(
         except Exception as exc:
             db.rollback()
             _cleanup_created_keys(storage, created_keys)
-            err_code = exc.code if isinstance(exc, SeparationEngineError) else "EXPORT_BUILD_FAILED"
-            err_msg = (
-                exc.message
-                if isinstance(exc, SeparationEngineError)
-                else "Export packaging failed due to a server processing error."
-            )
+            if isinstance(exc, SeparationEngineError | AppError):
+                err_code = exc.code
+                err_msg = exc.message
+            else:
+                err_code = "EXPORT_BUILD_FAILED"
+                err_msg = "Export packaging failed due to a server processing error."
             logger.exception("Phase 11 export run %s failed (%s)", run_id, err_code)
             with session_factory() as err_db:
                 err_run = err_db.scalar(select(ProcessingRun).where(ProcessingRun.id == run_id))

@@ -7,6 +7,12 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
 from app.core.config import Settings, get_settings
 from app.core.enums import (
     AuditAction,
@@ -29,11 +35,6 @@ from app.models import (
 )
 from app.services.storage.backend import LocalStorageBackend
 from app.services.workspace import artwork_service
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from PIL import Image
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, sessionmaker
 
 
 def _make_png_bytes(
@@ -664,6 +665,7 @@ def test_supabase_storage_maps_400_not_found_and_404_to_missing_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import httpx
+
     from app.core.errors import NotFoundError, ServiceUnavailableError
     from app.services.storage.backend import SupabaseS3StorageBackend
 
@@ -727,8 +729,9 @@ def test_task_dispatcher_limits_concurrent_background_tasks(tmp_path: Path) -> N
     import threading
     import time
 
-    from app.services.tasks.dispatcher import TaskDispatcher
     from fastapi import BackgroundTasks
+
+    from app.services.tasks.dispatcher import TaskDispatcher
 
     engine = build_engine(f"sqlite:///{(tmp_path / 'disp.db').as_posix()}")
     settings = Settings(max_concurrent_background_tasks=1)
@@ -768,3 +771,160 @@ def test_task_dispatcher_limits_concurrent_background_tasks(tmp_path: Path) -> N
     for t in threads:
         t.join(timeout=5.0)
     assert peak_active == 1
+
+
+def test_supabase_storage_chunks_large_objects_transparently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    import httpx
+
+    from app.core.errors import NotFoundError, ServiceUnavailableError
+    from app.services.storage.backend import SupabaseS3StorageBackend
+
+    settings = Settings(
+        storage_backend="s3",
+        supabase_url="https://project.supabase.co",
+        supabase_service_role_key="service-role-key",
+        object_storage_bucket="textile-studio-private",
+        local_storage_path=str(tmp_path),
+    )
+    backend = SupabaseS3StorageBackend(settings)
+    backend.chunk_threshold_bytes = 1024
+    backend.chunk_part_bytes = 400
+
+    store: dict[str, bytes] = {}
+    prefix = f"{backend.base_url}/storage/v1/object/{backend.bucket}/"
+
+    def _extract_key(url: str) -> str:
+        assert url.startswith(prefix)
+        return url[len(prefix) :]
+
+    def _fake_post(
+        url: str,
+        headers: dict[str, str] | None = None,
+        content: object = None,
+        timeout: float = 60.0,
+    ) -> httpx.Response:
+        key = _extract_key(url)
+        raw = content if isinstance(content, bytes) else b"".join(content)  # type: ignore[arg-type]
+        if headers and headers.get("Content-Length") is not None:
+            assert int(headers["Content-Length"]) == len(raw)
+        store[key] = raw
+        return httpx.Response(200, json={"Key": key})
+
+    def _fake_get(
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 60.0,
+    ) -> httpx.Response:
+        key = _extract_key(url)
+        if key not in store:
+            return httpx.Response(
+                400, json={"statusCode": "404", "error": "not_found", "message": "Object not found"}
+            )
+        return httpx.Response(200, content=store[key])
+
+    def _fake_head(
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> httpx.Response:
+        key = _extract_key(url)
+        if key not in store:
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"content-length": str(len(store[key]))})
+
+    def _fake_delete(
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> httpx.Response:
+        key = _extract_key(url)
+        store.pop(key, None)
+        return httpx.Response(200)
+
+    def _fake_send(
+        self: httpx.Client, request: httpx.Request, *, stream: bool = False
+    ) -> httpx.Response:
+        key = _extract_key(str(request.url))
+        if key not in store:
+            return httpx.Response(
+                400,
+                json={"statusCode": "404", "error": "not_found", "message": "Object not found"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            headers={"content-length": str(len(store[key]))},
+            content=store[key],
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.setattr(httpx, "get", _fake_get)
+    monkeypatch.setattr(httpx, "head", _fake_head)
+    monkeypatch.setattr(httpx, "delete", _fake_delete)
+    monkeypatch.setattr(httpx.Client, "send", _fake_send)
+
+    large_key = f"organizations/{uuid.uuid4()}/jobs/{uuid.uuid4()}/derived/big.psd"
+    payload = b"8BPS" + bytes(i % 251 for i in range(1100))
+    backend.put_bytes(large_key, payload)
+
+    assert f"{large_key}.part.0000" in store
+    assert f"{large_key}.part.0001" in store
+    assert f"{large_key}.part.0002" in store
+    manifest = json.loads(store[large_key].decode("utf-8"))
+    assert manifest["total_bytes"] == len(payload)
+
+    assert backend.read_bytes(large_key) == payload
+    streamed = b"".join(backend.iter_chunks(large_key, chunk_size=128))
+    assert streamed == payload
+
+    # Regular small JSON export manifest must not be treated as chunked storage metadata.
+    json_key = f"organizations/{uuid.uuid4()}/jobs/{uuid.uuid4()}/derived/manifest.json"
+    normal_json = json.dumps({"job_id": "123", "plates": []}).encode("utf-8")
+    backend.put_bytes(json_key, normal_json)
+    assert backend.read_bytes(json_key) == normal_json
+    assert b"".join(backend.iter_chunks(json_key, chunk_size=16)) == normal_json
+
+    # commit_temp_file uses the same chunking transparently and deletes the temp file.
+    temp_file = tmp_path / "big_upload.psd"
+    temp_file.write_bytes(payload)
+    temp_key = f"organizations/{uuid.uuid4()}/jobs/{uuid.uuid4()}/originals/up.psd"
+    backend.commit_temp_file(temp_file, temp_key)
+    assert not temp_file.exists()
+    assert backend.read_bytes(temp_key) == payload
+
+    # delete_object deletes manifest and all parts.
+    backend.delete_object(large_key)
+    assert large_key not in store
+    assert f"{large_key}.part.0000" not in store
+    assert f"{large_key}.part.0002" not in store
+
+    # Missing part raises NotFoundError synchronously in iter_chunks.
+    store.pop(f"{temp_key}.part.0000")
+    with pytest.raises(NotFoundError) as missing_part_exc:
+        backend.iter_chunks(temp_key)
+    assert missing_part_exc.value.code == "ASSET_FILE_MISSING"
+
+    # Partial failure during chunked upload cleans up previously uploaded parts.
+    fail_key = f"organizations/{uuid.uuid4()}/jobs/{uuid.uuid4()}/derived/fail.psd"
+
+    def _fail_second_part(
+        url: str,
+        headers: dict[str, str] | None = None,
+        content: object = None,
+        timeout: float = 60.0,
+    ) -> httpx.Response:
+        key = _extract_key(url)
+        if key.endswith(".part.0001"):
+            return httpx.Response(400, json={"statusCode": "413", "message": "Payload too large"})
+        return _fake_post(url, headers=headers, content=content, timeout=timeout)
+
+    monkeypatch.setattr(httpx, "post", _fail_second_part)
+    with pytest.raises(ServiceUnavailableError) as up_exc:
+        backend.put_bytes(fail_key, payload)
+    assert up_exc.value.code == "STORAGE_UPLOAD_FAILED"
+    assert f"{fail_key}.part.0000" not in store

@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
+import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +21,62 @@ from app.core.enums import StorageBackendType
 from app.core.errors import NotFoundError, PayloadTooLargeError, ServiceUnavailableError
 
 _MISSING_MESSAGE = "Stored asset data was not found."
+_CHUNK_MAGIC = "TEXTILE_STUDIO_CHUNKED_OBJECT_V1"
+_CHUNK_MANIFEST_MAX_BYTES = 262_144
+_CHUNK_THRESHOLD_BYTES = 40 * 1024 * 1024  # Safely under Supabase Storage's 50 MiB object cap
+_CHUNK_PART_BYTES = 32 * 1024 * 1024
+_STREAM_SLICE_BYTES = 1024 * 1024
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_chunk_manifest(data: bytes) -> tuple[int, list[str]] | None:
+    """Parse an internal chunked-object manifest, returning `(total_bytes, part_keys)` or None."""
+    if len(data) > _CHUNK_MANIFEST_MAX_BYTES or not data.lstrip().startswith(b"{"):
+        return None
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or set(payload.keys()) != {"magic", "total_bytes", "parts"}:
+        return None
+    if payload.get("magic") != _CHUNK_MAGIC:
+        return None
+    total_bytes = payload.get("total_bytes")
+    parts = payload.get("parts")
+    if (
+        not isinstance(total_bytes, int)
+        or isinstance(total_bytes, bool)
+        or total_bytes < 0
+        or not isinstance(parts, list)
+        or not parts
+        or not all(isinstance(part, str) and part for part in parts)
+    ):
+        return None
+    try:
+        clean_parts = [_validate_storage_key(part) for part in parts]
+    except ValueError:
+        return None
+    return total_bytes, clean_parts
+
+
+def _iter_memory_slices(mv: memoryview, start: int, end: int) -> Iterator[bytes]:
+    """Yield 1 MiB byte slices from a memoryview span without duplicating the whole chunk."""
+    for pos in range(start, end, _STREAM_SLICE_BYTES):
+        yield bytes(mv[pos : min(pos + _STREAM_SLICE_BYTES, end)])
+
+
+def _iter_file_slices(path: Path, start: int, length: int) -> Iterator[bytes]:
+    """Stream `length` bytes from `path` starting at `start` using a bounded buffer."""
+    remaining = length
+    with path.open("rb") as handle:
+        handle.seek(start)
+        while remaining > 0:
+            chunk = handle.read(min(_STREAM_SLICE_BYTES, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
 
 
 def _is_missing_object_response(status_code: int, body: bytes) -> bool:
@@ -245,6 +303,8 @@ class SupabaseS3StorageBackend:
         self.service_key = settings.supabase_service_role_key.get_secret_value()
         self.temp_dir = (settings.local_storage_path / ".tmp").resolve()
         self.temp_dir.mkdir(parents=True, exist_ok=True)
+        self.chunk_threshold_bytes = _CHUNK_THRESHOLD_BYTES
+        self.chunk_part_bytes = _CHUNK_PART_BYTES
 
     def _headers(self, content_type: str = "application/octet-stream") -> dict[str, str]:
         return {
@@ -257,6 +317,105 @@ class SupabaseS3StorageBackend:
         clean_key = _validate_storage_key(storage_key)
         return f"{self.base_url}/storage/v1/object/{self.bucket}/{clean_key}"
 
+    def _post_object(
+        self,
+        storage_key: str,
+        *,
+        body_factory: Callable[[], bytes | Iterator[bytes]],
+        content_length: int,
+        content_type: str = "application/octet-stream",
+        error_message: str,
+        retries: int = 2,
+    ) -> None:
+        url = self._object_url(storage_key)
+        headers = {
+            **self._headers(content_type),
+            "x-upsert": "false",
+            "Content-Length": str(content_length),
+        }
+        for attempt in range(retries):
+            try:
+                resp = httpx.post(
+                    url,
+                    headers=headers,
+                    content=body_factory(),
+                    timeout=180.0,
+                )
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "Supabase Storage POST failed (attempt %d/%d) for %s: %r",
+                    attempt + 1,
+                    retries,
+                    storage_key,
+                    exc,
+                )
+                if attempt + 1 < retries:
+                    time.sleep(1.0)
+                    continue
+                raise ServiceUnavailableError(
+                    code="STORAGE_UPLOAD_FAILED",
+                    message=error_message,
+                ) from exc
+            if resp.status_code < 400:
+                return
+            logger.warning(
+                "Supabase Storage POST returned HTTP %s (attempt %d/%d) for %s: %s",
+                resp.status_code,
+                attempt + 1,
+                retries,
+                storage_key,
+                resp.text[:300],
+            )
+            if resp.status_code >= 500 and attempt + 1 < retries:
+                time.sleep(1.0)
+                continue
+            raise ServiceUnavailableError(
+                code="STORAGE_UPLOAD_FAILED",
+                message=error_message,
+            )
+
+    def _cleanup_parts(self, part_keys: list[str]) -> None:
+        for part_key in part_keys:
+            try:
+                httpx.delete(self._object_url(part_key), headers=self._headers(), timeout=30.0)
+            except httpx.HTTPError:
+                logger.warning("Failed cleanup for partial upload part %s.", part_key)
+
+    def _upload_chunked(
+        self,
+        clean_key: str,
+        *,
+        total_bytes: int,
+        part_factory_for_span: Callable[[int, int], Callable[[], bytes | Iterator[bytes]]],
+        error_message: str,
+    ) -> None:
+        uploaded_parts: list[str] = []
+        try:
+            for idx, offset in enumerate(range(0, total_bytes, self.chunk_part_bytes)):
+                end = min(total_bytes, offset + self.chunk_part_bytes)
+                part_key = f"{clean_key}.part.{idx:04d}"
+                self._post_object(
+                    part_key,
+                    body_factory=part_factory_for_span(offset, end),
+                    content_length=end - offset,
+                    error_message=error_message,
+                )
+                uploaded_parts.append(part_key)
+            manifest = json.dumps(
+                {"magic": _CHUNK_MAGIC, "total_bytes": total_bytes, "parts": uploaded_parts},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            self._post_object(
+                clean_key,
+                body_factory=lambda: manifest,
+                content_length=len(manifest),
+                content_type="application/json",
+                error_message=error_message,
+            )
+        except Exception:
+            self._cleanup_parts(uploaded_parts)
+            raise
+
     async def stream_to_temp_and_hash(
         self,
         chunk_reader: AsyncIterator[bytes],
@@ -268,38 +427,58 @@ class SupabaseS3StorageBackend:
         )
 
     def commit_temp_file(self, temp_path: Path, storage_key: str) -> None:
+        err_msg = "Failed to persist artwork in private object storage."
+        clean_key = _validate_storage_key(storage_key)
         try:
-            with temp_path.open("rb") as handle:
-                resp = httpx.post(
-                    self._object_url(storage_key),
-                    headers={**self._headers(), "x-upsert": "false"},
-                    content=handle.read(),
-                    timeout=60.0,
+            total = temp_path.stat().st_size
+            if total <= self.chunk_threshold_bytes:
+                self._post_object(
+                    clean_key,
+                    body_factory=lambda: temp_path.read_bytes(),
+                    content_length=total,
+                    error_message=err_msg,
                 )
-            if resp.status_code >= 400:
-                raise ServiceUnavailableError(
-                    code="STORAGE_UPLOAD_FAILED",
-                    message="Failed to persist artwork in private object storage.",
+            else:
+
+                def _file_part_factory(start: int, end: int) -> Callable[[], Iterator[bytes]]:
+                    return lambda: _iter_file_slices(temp_path, start, end - start)
+
+                self._upload_chunked(
+                    clean_key,
+                    total_bytes=total,
+                    part_factory_for_span=_file_part_factory,
+                    error_message=err_msg,
                 )
         finally:
             temp_path.unlink(missing_ok=True)
 
     def put_bytes(self, storage_key: str, data: bytes) -> None:
-        resp = httpx.post(
-            self._object_url(storage_key),
-            headers={**self._headers(), "x-upsert": "false"},
-            content=data,
-            timeout=60.0,
-        )
-        if resp.status_code >= 400:
-            raise ServiceUnavailableError(
-                code="STORAGE_UPLOAD_FAILED",
-                message="Failed to persist derived preview in private object storage.",
+        err_msg = "Failed to persist derived asset in private object storage."
+        clean_key = _validate_storage_key(storage_key)
+        total = len(data)
+        if total <= self.chunk_threshold_bytes:
+            self._post_object(
+                clean_key,
+                body_factory=lambda: data,
+                content_length=total,
+                error_message=err_msg,
             )
+            return
+        mv = memoryview(data)
 
-    def read_bytes(self, storage_key: str) -> bytes:
+        def _memory_part_factory(start: int, end: int) -> Callable[[], Iterator[bytes]]:
+            return lambda: _iter_memory_slices(mv, start, end)
+
+        self._upload_chunked(
+            clean_key,
+            total_bytes=total,
+            part_factory_for_span=_memory_part_factory,
+            error_message=err_msg,
+        )
+
+    def _read_single_bytes(self, storage_key: str) -> bytes:
         try:
-            resp = httpx.get(self._object_url(storage_key), headers=self._headers(), timeout=60.0)
+            resp = httpx.get(self._object_url(storage_key), headers=self._headers(), timeout=120.0)
         except httpx.HTTPError as exc:
             raise ServiceUnavailableError(
                 code="STORAGE_READ_FAILED",
@@ -314,10 +493,26 @@ class SupabaseS3StorageBackend:
             )
         return resp.content
 
-    def iter_chunks(self, storage_key: str, *, chunk_size: int = 65_536) -> Iterator[bytes]:
-        # The request is made and checked before returning, so a missing object or a storage
-        # outage becomes a clean 404/503 instead of a download that breaks after "200 OK".
-        client = httpx.Client(timeout=60.0)
+    def read_bytes(self, storage_key: str) -> bytes:
+        raw = self._read_single_bytes(storage_key)
+        parsed = _parse_chunk_manifest(raw)
+        if parsed is None:
+            return raw
+        expected_total, parts = parsed
+        out = bytearray()
+        for part_key in parts:
+            out.extend(self._read_single_bytes(part_key))
+        if len(out) != expected_total:
+            raise ServiceUnavailableError(
+                code="STORAGE_READ_FAILED",
+                message="Retrieved chunked asset size does not match manifest.",
+            )
+        return bytes(out)
+
+    def _open_stream(
+        self, storage_key: str
+    ) -> tuple[httpx.Client, httpx.Response]:
+        client = httpx.Client(timeout=120.0)
         try:
             resp = client.send(
                 client.build_request("GET", self._object_url(storage_key), headers=self._headers()),
@@ -340,18 +535,126 @@ class SupabaseS3StorageBackend:
                 code="STORAGE_READ_FAILED",
                 message="Unable to stream asset from private object storage.",
             )
+        return client, resp
 
-        def _chunks() -> Iterator[bytes]:
+    def iter_chunks(self, storage_key: str, *, chunk_size: int = 65_536) -> Iterator[bytes]:
+        # The request is made and checked before returning, so a missing object or a storage
+        # outage becomes a clean 404/503 instead of a download that breaks after "200 OK".
+        client, resp = self._open_stream(storage_key)
+        try:
+            raw_iter = resp.iter_bytes(chunk_size=chunk_size)
+            first_chunk = next(raw_iter, b"")
+        except httpx.HTTPError as exc:
+            resp.close()
+            client.close()
+            raise ServiceUnavailableError(
+                code="STORAGE_READ_FAILED",
+                message="Unable to stream asset from private object storage.",
+            ) from exc
+
+        if not first_chunk:
+            resp.close()
+            client.close()
+            return iter(())
+
+        raw_clen = resp.headers.get("content-length")
+        clen = int(raw_clen) if raw_clen is not None and raw_clen.isdigit() else None
+        if first_chunk.lstrip().startswith(b"{") and (
+            clen is None or clen <= _CHUNK_MANIFEST_MAX_BYTES
+        ):
+            prefix = bytearray(first_chunk)
+            while len(prefix) <= _CHUNK_MANIFEST_MAX_BYTES:
+                more = next(raw_iter, None)
+                if more is None:
+                    break
+                prefix.extend(more)
+            if len(prefix) <= _CHUNK_MANIFEST_MAX_BYTES:
+                parsed = _parse_chunk_manifest(bytes(prefix))
+                if parsed is not None:
+                    expected_total, parts = parsed
+                    resp.close()
+                    client.close()
+                    return self._iter_chunked_manifest(
+                        expected_total=expected_total, parts=parts, chunk_size=chunk_size
+                    )
+            first_chunk = bytes(prefix)
+
+        def _single_chunks() -> Iterator[bytes]:
             try:
-                yield from resp.iter_bytes(chunk_size=chunk_size)
+                for pos in range(0, len(first_chunk), chunk_size):
+                    yield first_chunk[pos : pos + chunk_size]
+                yield from raw_iter
             finally:
                 resp.close()
                 client.close()
 
-        return _chunks()
+        return _single_chunks()
+
+    def _iter_chunked_manifest(
+        self,
+        *,
+        expected_total: int,
+        parts: list[str],
+        chunk_size: int,
+    ) -> Iterator[bytes]:
+        first_client, first_resp = self._open_stream(parts[0])
+
+        def _parts_stream() -> Iterator[bytes]:
+            streamed = 0
+            cur_client: httpx.Client | None = first_client
+            cur_resp: httpx.Response | None = first_resp
+            try:
+                for idx in range(len(parts)):
+                    if idx > 0:
+                        cur_client, cur_resp = self._open_stream(parts[idx])
+                    assert cur_resp is not None
+                    for chunk in cur_resp.iter_bytes(chunk_size=chunk_size):
+                        streamed += len(chunk)
+                        yield chunk
+                    cur_resp.close()
+                    if cur_client is not None:
+                        cur_client.close()
+                    cur_resp = None
+                    cur_client = None
+                if streamed != expected_total:
+                    raise ServiceUnavailableError(
+                        code="STORAGE_READ_FAILED",
+                        message="Streamed chunked asset length does not match manifest.",
+                    )
+            finally:
+                if cur_resp is not None:
+                    cur_resp.close()
+                if cur_client is not None:
+                    cur_client.close()
+
+        return _parts_stream()
 
     def delete_object(self, storage_key: str) -> None:
-        httpx.delete(self._object_url(storage_key), headers=self._headers(), timeout=30.0)
+        clean_key = _validate_storage_key(storage_key)
+        parts_to_delete: list[str] = []
+        try:
+            head = httpx.head(self._object_url(clean_key), headers=self._headers(), timeout=15.0)
+            clen = head.headers.get("content-length")
+            if (
+                head.status_code == 200
+                and clen is not None
+                and clen.isdigit()
+                and int(clen) <= _CHUNK_MANIFEST_MAX_BYTES
+            ):
+                get_resp = httpx.get(
+                    self._object_url(clean_key), headers=self._headers(), timeout=15.0
+                )
+                if get_resp.status_code == 200:
+                    parsed = _parse_chunk_manifest(get_resp.content)
+                    if parsed is not None:
+                        parts_to_delete = parsed[1]
+        except httpx.HTTPError:
+            pass
+        for key in [*parts_to_delete, clean_key]:
+            try:
+                httpx.delete(self._object_url(key), headers=self._headers(), timeout=30.0)
+            except httpx.HTTPError:
+                logger.warning("Failed deleting storage key %s cleanly.", key, exc_info=True)
 
     @contextmanager
     def open_local_copy(self, storage_key: str) -> Iterator[Path]:
