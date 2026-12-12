@@ -687,15 +687,20 @@ def _resample_plates_for_output(
             ink_rgbs=[(p.rgb_r, p.rgb_g, p.rgb_b) for p in plates],
         )
         del labels
-        # Ink pixels per screen, straight from the shared label map (no PNG decode later).
-        counts = np.bincount(up.ravel() + 1, minlength=len(plates) + 1)[1:].tolist()
+        # Ink pixels per screen, counted one boolean mask at a time so numpy.bincount
+        # never materializes a giant int64 intermediate array over the full output canvas.
+        counts: list[int] = [0] * len(plates)
         new_bytes = []
         for i in range(len(plates)):
-            m = np.where(up == i, 255, 0).astype(np.uint8)
+            sel = up == i
+            counts[i] = int(np.count_nonzero(sel))
+            m = np.where(sel, np.uint8(255), np.uint8(0))
+            del sel
             new_bytes.append(_encode_mask_png(m))
             del m
+        del up
         method = RESAMPLE_METHOD_GUIDED if guide is not None else RESAMPLE_METHOD_SMOOTH
-        known_counts: list[int] | None = [int(c) for c in counts]
+        known_counts: list[int] | None = counts
     else:
         new_bytes = [_encode_mask_png(upscale_soft_mask(m, out_w, out_h)) for m in masks]
         method = "bicubic_soft_mask_resample"

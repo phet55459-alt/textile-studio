@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import io
 import struct
+import tempfile
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import IO, Literal
 from xml.sax.saxutils import escape as _xml_escape
 
 import cv2
@@ -185,7 +186,7 @@ def _packbits_rows_consumed(
 
 
 def decode_packbits_plane(
-    data: bytes, start: int, row_lens: Sequence[int], *, height: int, width: int
+    data: bytes | memoryview, start: int, row_lens: Sequence[int], *, height: int, width: int
 ) -> np.ndarray:
     """
     Strictly decode `height` PackBits scanlines stored back to back from `data[start:]`.
@@ -207,17 +208,18 @@ def decode_packbits_plane(
     buf = np.frombuffer(data, dtype=np.int8, count=total, offset=start)
     stops = _packbits_rows_consumed(buf, starts, ends, width)
     if bool(np.all(stops == ends)):
-        packed = data[start : start + total]
+        packed = bytes(data[start : start + total])
     else:  # bytes after a full row are ignored, as the row-by-row decoder does
         packed = b"".join(
-            data[start + int(a) : start + int(b)] for a, b in zip(starts, stops, strict=True)
+            bytes(data[start + int(a) : start + int(b)])
+            for a, b in zip(starts, stops, strict=True)
         )
     plane = Image.frombytes("L", (width, height), packed, "packbits", "L")
     return np.array(plane, dtype=np.uint8)
 
 
 def validate_packbits_plane(
-    data: bytes, start: int, row_lens: Sequence[int], *, height: int, width: int
+    data: bytes | memoryview, start: int, row_lens: Sequence[int], *, height: int, width: int
 ) -> None:
     """Check `height` PackBits scanlines like `decode_packbits_plane`, without decoding."""
     if len(row_lens) != height:
@@ -348,47 +350,24 @@ def _encode_layer_channels_packbits(
         return result
 
     is_soft = mask_crop.dtype == np.uint8 and bool(np.any((mask_crop > 0) & (mask_crop < 255)))
-    row_lengths: dict[int, list[int]] = {-1: [], 0: [], 1: [], 2: []}
-    row_chunks: dict[int, list[bytes]] = {-1: [], 0: [], 1: [], 2: []}
+    if is_soft:
+        row_bool = mask_crop > 0
+        encoded = {
+            -1: _encode_packbits_channel_blob(mask_crop),
+            0: _encode_packbits_channel_blob(np.where(row_bool, np.uint8(rgb_r), np.uint8(0))),
+            1: _encode_packbits_channel_blob(np.where(row_bool, np.uint8(rgb_g), np.uint8(0))),
+            2: _encode_packbits_channel_blob(np.where(row_bool, np.uint8(rgb_b), np.uint8(0))),
+        }
+        del row_bool
+        return encoded
 
-    prev_mask_row_bytes: bytes | None = None
-    prev_encoded: dict[int, bytes] = {}
-
-    for y in range(bh):
-        row = mask_crop[y]
-        row_key = row.tobytes()
-        if prev_mask_row_bytes is not None and row_key == prev_mask_row_bytes:
-            enc_map = prev_encoded
-        else:
-            row_bool = row > 0
-            alpha_blob = (
-                _encode_packbits_scanline_uint8(row)
-                if is_soft
-                else _encode_packbits_from_mask_row(row_bool, true_val=255)
-            )
-            enc_map = {
-                -1: alpha_blob,
-                0: _encode_packbits_from_mask_row(row_bool, true_val=rgb_r),
-                1: _encode_packbits_from_mask_row(row_bool, true_val=rgb_g),
-                2: _encode_packbits_from_mask_row(row_bool, true_val=rgb_b),
-            }
-            prev_mask_row_bytes = row_key
-            prev_encoded = enc_map
-
-        for ch_id in (-1, 0, 1, 2):
-            blob = enc_map[ch_id]
-            row_lengths[ch_id].append(len(blob))
-            row_chunks[ch_id].append(blob)
-
-    encoded: dict[int, bytes] = {}
-    for ch_id in (-1, 0, 1, 2):
-        buf = io.BytesIO()
-        buf.write(struct.pack(">H", 1))
-        buf.write(struct.pack(f">{bh}H", *row_lengths[ch_id]))
-        for chunk in row_chunks[ch_id]:
-            buf.write(chunk)
-        encoded[ch_id] = buf.getvalue()
-    return encoded
+    row_bool = mask_crop > 0
+    return {
+        -1: _encode_packbits_channel_blob(np.where(row_bool, np.uint8(255), np.uint8(0))),
+        0: _encode_packbits_channel_blob(np.where(row_bool, np.uint8(rgb_r), np.uint8(0))),
+        1: _encode_packbits_channel_blob(np.where(row_bool, np.uint8(rgb_g), np.uint8(0))),
+        2: _encode_packbits_channel_blob(np.where(row_bool, np.uint8(rgb_b), np.uint8(0))),
+    }
 
 
 def _pack_image_resource_block(resource_id: int, payload: bytes) -> bytes:
@@ -443,12 +422,171 @@ def _validate_psd_canvas(
         )
 
 
+_SPOOL_MAX_BYTES = 8 * 1024 * 1024
+_STREAM_COPY_BYTES = 1024 * 1024
+
+
+def _copy_file_span(src: IO[bytes], dst: IO[bytes], offset: int, length: int) -> None:
+    """Copy a byte span sequentially between file-like objects using a 1 MiB buffer."""
+    src.seek(offset)
+    remaining = length
+    while remaining > 0:
+        chunk = src.read(min(_STREAM_COPY_BYTES, remaining))
+        if not chunk:
+            break
+        dst.write(chunk)
+        remaining -= len(chunk)
+
+
+def _encode_packbits_plane_c(
+    plane: np.ndarray,
+    row_lengths: list[int],
+    dst: IO[bytes] | None = None,
+    out_rows: list[bytes] | None = None,
+) -> bool:
+    """
+    Encode a 2D uint8 plane as Adobe PackBits scanlines via Pillow/libtiff C strips.
+
+    Returns False without mutating `row_lengths`, `dst`, or `out_rows` if single-row
+    TIFF strip layout is unavailable, so callers fall back safely to Python RLE.
+    """
+    if plane.ndim != 2:
+        raise ValueError("PackBits plane must be 2D.")
+    h, w = int(plane.shape[0]), int(plane.shape[1])
+    if h == 0:
+        return True
+    if w == 0:
+        row_lengths.extend([0] * h)
+        if out_rows is not None:
+            out_rows.extend([b""] * h)
+        return True
+
+    first_val = int(plane[0, 0])
+    if bool(np.all(plane == first_val)):
+        row_enc = _encode_constant_packbits_row(first_val, w)
+        row_lengths.extend([len(row_enc)] * h)
+        if dst is not None:
+            block = row_enc * min(h, 256)
+            full, rem = divmod(h, 256)
+            for _ in range(full):
+                dst.write(block)
+            if rem:
+                dst.write(row_enc * rem)
+        if out_rows is not None:
+            out_rows.extend([row_enc] * h)
+        return True
+
+    plane_u8 = (
+        plane
+        if (plane.dtype == np.uint8 and plane.flags.c_contiguous)
+        else np.ascontiguousarray(plane, dtype=np.uint8)
+    )
+    buf = io.BytesIO()
+    try:
+        Image.fromarray(plane_u8).save(
+            buf, format="TIFF", compression="packbits", tiffinfo={278: 1}
+        )
+        if plane_u8 is not plane:
+            del plane_u8
+        buf.seek(0)
+        with Image.open(buf) as tif:
+            tags = getattr(tif, "tag_v2", None)
+            if tags is None:
+                return False
+            raw_offs = tags.get(273)
+            raw_cnts = tags.get(279)
+            rps = tags.get(278)
+        if raw_offs is None or raw_cnts is None or rps not in (1, (1,)):
+            return False
+        offs = (raw_offs,) if isinstance(raw_offs, int) else tuple(raw_offs)
+        cnts = (raw_cnts,) if isinstance(raw_cnts, int) else tuple(raw_cnts)
+        if len(offs) != h or len(cnts) != h:
+            return False
+        mv = buf.getbuffer()
+        try:
+            mv_len = len(mv)
+            if any(
+                off < 0 or cnt < 0 or off + cnt > mv_len
+                for off, cnt in zip(offs, cnts, strict=True)
+            ):
+                return False
+            if dst is not None:
+                contiguous = all(offs[i] + cnts[i] == offs[i + 1] for i in range(h - 1))
+                if contiguous:
+                    total_span = offs[-1] + cnts[-1] - offs[0]
+                    dst.write(mv[offs[0] : offs[0] + total_span])
+                else:
+                    for off, cnt in zip(offs, cnts, strict=True):
+                        dst.write(mv[off : off + cnt])
+            if out_rows is not None:
+                for off, cnt in zip(offs, cnts, strict=True):
+                    out_rows.append(bytes(mv[off : off + cnt]))
+            row_lengths.extend(cnts)
+            return True
+        finally:
+            mv.release()
+    except Exception:
+        return False
+    finally:
+        buf.close()
+
+
+def _encode_packbits_channel_blob(plane: np.ndarray) -> bytes:
+    """Encode a 2D uint8 plane into one PSD channel payload (compression + lengths + rows)."""
+    bh = int(plane.shape[0])
+    buf = io.BytesIO()
+    buf.write(struct.pack(">H", 1))
+    buf.write(b"\x00" * (bh * 2))
+    row_lengths: list[int] = []
+    _encode_packbits_plane_to_stream(plane, row_lengths, buf)
+    buf.seek(2)
+    buf.write(struct.pack(f">{bh}H", *row_lengths))
+    blob = buf.getvalue()
+    buf.close()
+    return blob
+
+
+def _encode_packbits_plane_to_stream(
+    plane: np.ndarray,
+    row_lengths: list[int],
+    dst: IO[bytes],
+) -> None:
+    """PackBits-encode an 8-bit plane directly to a stream, deduping consecutive identical rows."""
+    if _encode_packbits_plane_c(plane, row_lengths, dst=dst):
+        return
+    prev_key: bytes | None = None
+    prev_enc = b""
+    for y in range(int(plane.shape[0])):
+        row = plane[y]
+        key = row.tobytes()
+        if key != prev_key:
+            prev_enc = _encode_packbits_scanline_uint8(row)
+            prev_key = key
+        row_lengths.append(len(prev_enc))
+        dst.write(prev_enc)
+
+
+def _encode_bool_plane_to_stream(
+    plane: np.ndarray,
+    *,
+    true_val: int,
+    row_lengths: list[int],
+    dst: IO[bytes],
+) -> None:
+    """PackBits-encode a boolean plane directly to a stream."""
+    u8 = np.where(plane, np.uint8(true_val & 0xFF), np.uint8(0))
+    _encode_packbits_plane_to_stream(u8, row_lengths, dst)
+    del u8
+
+
 def _encode_packbits_plane_rows(
     plane: np.ndarray,
     row_lengths: list[int],
     encoded_rows: list[bytes],
 ) -> None:
     """Encode a 2D uint8 plane scanline-by-scanline into PackBits RLE with row deduplication."""
+    if _encode_packbits_plane_c(plane, row_lengths, out_rows=encoded_rows):
+        return
     height = int(plane.shape[0])
     prev_row_bytes: bytes | None = None
     prev_enc: bytes = b""
@@ -743,8 +881,8 @@ class _LayerTints:
 
 
 _NO_TINTS = _LayerTints(
-    ys=np.zeros(0, dtype=np.int64),
-    xs=np.zeros(0, dtype=np.int64),
+    ys=np.zeros(0, dtype=np.int32),
+    xs=np.zeros(0, dtype=np.int32),
     rgb=np.zeros((0, 3), dtype=np.uint8),
 )
 
@@ -844,14 +982,16 @@ def _soft_layer_alpha(
             )
             alpha[ty0:ty1, tx0:tx1] = a
             if tint is not None:
-                tint_ys.append(tint[0] + h0)
-                tint_xs.append(tint[1] + w0)
+                tint_ys.append((tint[0] + h0).astype(np.int32))
+                tint_xs.append((tint[1] + w0).astype(np.int32))
                 tint_rgb.append(tint[2])
     if not tint_ys:
         return alpha, _NO_TINTS
     ys_all = np.concatenate(tint_ys)
     xs_all = np.concatenate(tint_xs)
-    order = np.lexsort((xs_all, ys_all))  # row-major, as the channel encoder expects
+    key = ys_all.astype(np.int64) * w + xs_all
+    order = np.argsort(key)
+    del key
     return alpha, _LayerTints(
         ys=ys_all[order], xs=xs_all[order], rgb=np.concatenate(tint_rgb)[order]
     )
@@ -965,38 +1105,39 @@ def _encode_soft_layer_channels(
     resampling the layer can never pull a dark fringe in from transparent pixels.
     """
     bh, bw = int(alpha_crop.shape[0]), int(alpha_crop.shape[1])
-    row_lengths: dict[int, list[int]] = {-1: [], 0: [], 1: [], 2: []}
-    row_chunks: dict[int, list[bytes]] = {-1: [], 0: [], 1: [], 2: []}
-    bounds = np.searchsorted(tint_ys, np.arange(bh + 1))
-    flat = {ch: _encode_constant_packbits_row(rgb[ch], bw) for ch in range(3)}
-    prev_key: bytes | None = None
-    prev_alpha = b""
-    for y in range(bh):
-        row = alpha_crop[y]
-        key = row.tobytes()
-        if key != prev_key:
-            prev_alpha = _encode_packbits_scanline_uint8(row)
-            prev_key = key
-        enc = {-1: prev_alpha}
-        lo, hi = int(bounds[y]), int(bounds[y + 1])
+    encoded: dict[int, bytes] = {-1: _encode_packbits_channel_blob(alpha_crop)}
+    if tint_ys.size == 0:
         for ch in range(3):
-            if lo == hi:
-                enc[ch] = flat[ch]
-            else:
-                plane = np.full(bw, rgb[ch], dtype=np.uint8)
-                plane[tint_xs[lo:hi]] = tint_rgb[lo:hi, ch]
-                enc[ch] = _encode_packbits_scanline_uint8(plane)
-        for ch_id in (-1, 0, 1, 2):
-            row_lengths[ch_id].append(len(enc[ch_id]))
-            row_chunks[ch_id].append(enc[ch_id])
-    encoded: dict[int, bytes] = {}
-    for ch_id in (-1, 0, 1, 2):
+            row_enc = _encode_constant_packbits_row(rgb[ch], bw)
+            encoded[ch] = struct.pack(f">H{bh}H", 1, *([len(row_enc)] * bh)) + (row_enc * bh)
+        return encoded
+
+    tinted_rows, inv_idx = np.unique(tint_ys, return_inverse=True)
+    tint_row_map = np.full(bh, -1, dtype=np.int32)
+    tint_row_map[tinted_rows] = np.arange(int(tinted_rows.shape[0]), dtype=np.int32)
+    tinted_count = int(tinted_rows.shape[0])
+    for ch in range(3):
+        flat_enc = _encode_constant_packbits_row(rgb[ch], bw)
+        flat_len = len(flat_enc)
+        plane_t = np.full((tinted_count, bw), rgb[ch], dtype=np.uint8)
+        plane_t[inv_idx, tint_xs] = tint_rgb[:, ch]
+        t_lens: list[int] = []
+        t_chunks: list[bytes] = []
+        _encode_packbits_plane_rows(plane_t, t_lens, t_chunks)
+        del plane_t
+
+        row_lengths = [
+            flat_len if int(ti) < 0 else t_lens[int(ti)] for ti in tint_row_map
+        ]
         buf = io.BytesIO()
         buf.write(struct.pack(">H", 1))
-        buf.write(struct.pack(f">{bh}H", *row_lengths[ch_id]))
-        for chunk in row_chunks[ch_id]:
-            buf.write(chunk)
-        encoded[ch_id] = buf.getvalue()
+        buf.write(struct.pack(f">{bh}H", *row_lengths))
+        for ti in tint_row_map:
+            t_idx = int(ti)
+            buf.write(flat_enc if t_idx < 0 else t_chunks[t_idx])
+        t_chunks.clear()
+        encoded[ch] = buf.getvalue()
+        buf.close()
     return encoded
 
 
@@ -1183,15 +1324,21 @@ def build_print_ready_psd(
     names = [_format_layer_display_name(i, p.name, p.colour_hex) for i, p in enumerate(ordered)]
 
     def _render(get_mask: Callable[[int], np.ndarray]) -> bytes:
-        comp = np.full((canvas_height, canvas_width, 3), 255, dtype=np.uint8)
-        comp_rank = np.zeros((canvas_height, canvas_width), dtype=np.int16)
+        comp: np.ndarray | None = (
+            None
+            if soft_layer_edges
+            else np.full((canvas_height, canvas_width, 3), 255, dtype=np.uint8)
+        )
+        comp_rank = (
+            None if soft_layer_edges else np.zeros((canvas_height, canvas_width), dtype=np.int16)
+        )
         # Rank of the top-most screen at each pixel, hidden plates included (0 = paper).
         owner_rank = (
             np.zeros((canvas_height, canvas_width), dtype=np.int16) if soft_layer_edges else None
         )
+        has_overlap = False
         spot_lengths: list[int] = []
-        spot_rows: list[bytes] = []
-        records: dict[int, tuple[bytes, list[bytes]]] = {}
+        layer_spans: dict[int, tuple[bytes, int, int]] = {}
         # Two passes over the screens when edges are soft (spot rows first, then layers).
         steps = (2 * n if owner_rank is not None else n) or 1
         done = 0
@@ -1202,67 +1349,91 @@ def build_print_ready_psd(
             if progress is not None:
                 progress(min(1.0, done / steps))
 
-        for idx, plate in enumerate(ordered):
-            mask = get_mask(idx)
-            # Spot channel polarity: 0 = 100% ink, 255 = paper.
-            _encode_bool_plane_rows(
-                ~mask, true_val=255, row_lengths=spot_lengths, encoded_rows=spot_rows
-            )
-            if owner_rank is not None:
-                np.maximum(owner_rank, np.int16(rank[idx]), out=owner_rank, where=mask)
-                del mask
-                _tick()
-                continue
-            if plate.is_visible:
-                top_here = mask & (comp_rank < rank[idx])
-                comp[top_here] = rgbs[idx]
-                comp_rank[top_here] = rank[idx]
-                del top_here
-            records[idx] = _print_layer_record(
-                name=names[idx],
-                rgb=rgbs[idx],
-                is_visible=bool(plate.is_visible),
-                mask=mask,
-                layer_id=idx + 2,
-                canvas_width=canvas_width,
-                canvas_height=canvas_height,
-                lock_flags=_LSPF_LOCK_POSITION,
-            )
-            del mask
-            _tick()
+        with (
+            tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as spot_tmp,
+            tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as layer_blobs_tmp,
+            tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as comp_tmp,
+        ):
 
-        if owner_rank is not None:
-            rank_rgb = np.full((n + 1, 3), 255, dtype=np.uint8)
-            for idx in range(n):
-                rank_rgb[rank[idx]] = rgbs[idx]
-            # Bottom to top, so the composite is painted exactly as Photoshop stacks layers.
-            for idx in reversed(stack):
+            def _write_layer_span(rec_bytes: bytes, blobs: list[bytes]) -> tuple[bytes, int, int]:
+                offset = layer_blobs_tmp.tell()
+                total_len = 0
+                for blob in blobs:
+                    layer_blobs_tmp.write(blob)
+                    total_len += len(blob)
+                blobs.clear()
+                return rec_bytes, offset, total_len
+
+            for idx, plate in enumerate(ordered):
                 mask = get_mask(idx)
-                alpha, tints = _soft_layer_alpha(
-                    mask, rank=rank[idx], owner_rank=owner_rank, rank_rgb=rank_rgb
-                )
-                del mask
-                if ordered[idx].is_visible:
-                    _composite_soft_layer(comp, alpha, rgbs[idx], tints)
-                records[idx] = _print_layer_record(
+                if owner_rank is not None:
+                    if not has_overlap and bool(np.any((owner_rank > 0) & mask)):
+                        has_overlap = True
+                    np.maximum(owner_rank, np.int16(rank[idx]), out=owner_rank, where=mask)
+                spot_u8 = np.where(mask, np.uint8(0), np.uint8(255))
+                if owner_rank is not None:
+                    del mask
+                _encode_packbits_plane_to_stream(spot_u8, spot_lengths, spot_tmp)
+                del spot_u8
+                if owner_rank is not None:
+                    _tick()
+                    continue
+                if plate.is_visible and comp is not None and comp_rank is not None:
+                    top_here = mask & (comp_rank < rank[idx])
+                    comp[top_here] = rgbs[idx]
+                    comp_rank[top_here] = rank[idx]
+                    del top_here
+                rec_bytes, blobs = _print_layer_record(
                     name=names[idx],
                     rgb=rgbs[idx],
-                    is_visible=bool(ordered[idx].is_visible),
-                    mask=None,
+                    is_visible=bool(plate.is_visible),
+                    mask=mask,
                     layer_id=idx + 2,
                     canvas_width=canvas_width,
                     canvas_height=canvas_height,
                     lock_flags=_LSPF_LOCK_POSITION,
-                    alpha=alpha,
-                    tints=tints,
                 )
-                del alpha, tints
+                layer_spans[idx] = _write_layer_span(rec_bytes, blobs)
+                del mask, rec_bytes, blobs
                 _tick()
-            del owner_rank
 
-        # Layer records are stored bottom-to-top: paper first, then the stack reversed.
-        sequence = [
-            _print_layer_record(
+            if owner_rank is not None:
+                comp = np.full((canvas_height, canvas_width, 3), 255, dtype=np.uint8)
+                rank_rgb = np.full((n + 1, 3), 255, dtype=np.uint8)
+                for idx in range(n):
+                    rank_rgb[rank[idx]] = rgbs[idx]
+                # Bottom to top, so the composite is painted exactly as Photoshop stacks layers.
+                for idx in reversed(stack):
+                    mask = (
+                        get_mask(idx)
+                        if has_overlap
+                        else (owner_rank == np.int16(rank[idx]))
+                    )
+                    alpha, tints = _soft_layer_alpha(
+                        mask, rank=rank[idx], owner_rank=owner_rank, rank_rgb=rank_rgb
+                    )
+                    del mask
+                    if ordered[idx].is_visible:
+                        _composite_soft_layer(comp, alpha, rgbs[idx], tints)
+                    rec_bytes, blobs = _print_layer_record(
+                        name=names[idx],
+                        rgb=rgbs[idx],
+                        is_visible=bool(ordered[idx].is_visible),
+                        mask=None,
+                        layer_id=idx + 2,
+                        canvas_width=canvas_width,
+                        canvas_height=canvas_height,
+                        lock_flags=_LSPF_LOCK_POSITION,
+                        alpha=alpha,
+                        tints=tints,
+                    )
+                    layer_spans[idx] = _write_layer_span(rec_bytes, blobs)
+                    del alpha, tints, rec_bytes, blobs
+                    _tick()
+                del owner_rank
+
+            assert comp is not None
+            paper_rec, paper_blobs = _print_layer_record(
                 name=PRINT_PSD_PAPER_LAYER_NAME,
                 rgb=(255, 255, 255),
                 is_visible=True,
@@ -1273,65 +1444,64 @@ def build_print_ready_psd(
                 solid=True,
                 lock_flags=_LSPF_LOCK_ALL,
             )
-        ] + [records[i] for i in reversed(stack)]
+            paper_span = _write_layer_span(paper_rec, paper_blobs)
+            del paper_rec, paper_blobs
 
-        layer_info = io.BytesIO()
-        layer_info.write(struct.pack(">h", len(sequence)))  # positive: composite is opaque
-        for rec_bytes, _ in sequence:
-            layer_info.write(rec_bytes)
-        for _, blobs in sequence:
-            for blob in blobs:
-                layer_info.write(blob)
-        layer_info_bytes = layer_info.getvalue()
-        if len(layer_info_bytes) % 2:
-            layer_info_bytes += b"\x00"
-        layer_and_mask = (
-            struct.pack(">I", len(layer_info_bytes)) + layer_info_bytes + struct.pack(">I", 0)
-        )
+            comp_lengths: list[int] = []
+            for ch in range(3):
+                _encode_packbits_plane_to_stream(comp[:, :, ch], comp_lengths, comp_tmp)
+            del comp, comp_rank
 
-        comp_lengths: list[int] = []
-        comp_rows: list[bytes] = []
-        for ch in range(3):
-            _encode_packbits_plane_rows(comp[:, :, ch], comp_lengths, comp_rows)
-        del comp, comp_rank
-
-        spot_res = _build_spot_channel_resources(ordered, spot_solidity=spot_solidity)
-        out = io.BytesIO()
-        out.write(
-            struct.pack(
-                ">4sH6sHIIHH",
-                PSD_SIGNATURE,
-                PSD_VERSION,
-                b"\x00" * 6,
-                3 + n,
-                canvas_height,
-                canvas_width,
-                8,
-                PSD_COLOR_MODE_RGB,
+            sequence_spans = [paper_span] + [layer_spans[i] for i in reversed(stack)]
+            layer_spans.clear()
+            layer_info_len = 2 + sum(
+                len(rec_bytes) + blobs_len for rec_bytes, _, blobs_len in sequence_spans
             )
-        )
-        out.write(struct.pack(">I", 0))
-        out.write(_build_image_resources(dpi_x, dpi_y, extra_blocks=spot_res))
-        out.write(struct.pack(">I", len(layer_and_mask)))
-        out.write(layer_and_mask)
-        out.write(struct.pack(">H", 1))
-        all_lengths = comp_lengths + spot_lengths
-        out.write(struct.pack(f">{len(all_lengths)}H", *all_lengths))
-        for row in comp_rows:
-            out.write(row)
-        for row in spot_rows:
-            out.write(row)
-        return out.getvalue()
+            layer_info_pad = layer_info_len % 2
+            lm_len = 4 + layer_info_len + layer_info_pad + 4
+            comp_bytes_len = comp_tmp.tell()
+            spot_bytes_len = spot_tmp.tell()
+            spot_res = _build_spot_channel_resources(ordered, spot_solidity=spot_solidity)
+            all_lengths = comp_lengths + spot_lengths
+            comp_lengths.clear()
+            spot_lengths.clear()
 
-    # Each screen's PNG is decoded once; the second (soft-edge) pass reads it back from a
-    # bit-packed copy (1/8 of the memory of a bool mask, and far faster than a PNG decode).
-    packed: dict[int, np.ndarray] = {}
+            with tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as out_tmp:
+                out_tmp.write(
+                    struct.pack(
+                        ">4sH6sHIIHH",
+                        PSD_SIGNATURE,
+                        PSD_VERSION,
+                        b"\x00" * 6,
+                        3 + n,
+                        canvas_height,
+                        canvas_width,
+                        8,
+                        PSD_COLOR_MODE_RGB,
+                    )
+                )
+                out_tmp.write(struct.pack(">I", 0))
+                out_tmp.write(_build_image_resources(dpi_x, dpi_y, extra_blocks=spot_res))
+                out_tmp.write(struct.pack(">I", lm_len))
+                out_tmp.write(struct.pack(">I", layer_info_len))
+                out_tmp.write(struct.pack(">h", len(sequence_spans)))
+                for rec_bytes, _, _ in sequence_spans:
+                    out_tmp.write(rec_bytes)
+                for _, blob_off, blob_len in sequence_spans:
+                    _copy_file_span(layer_blobs_tmp, out_tmp, blob_off, blob_len)
+                sequence_spans.clear()
+                if layer_info_pad:
+                    out_tmp.write(b"\x00")
+                out_tmp.write(struct.pack(">I", 0))
+                out_tmp.write(struct.pack(">H", 1))
+                out_tmp.write(struct.pack(f">{len(all_lengths)}H", *all_lengths))
+                all_lengths.clear()
+                _copy_file_span(comp_tmp, out_tmp, 0, comp_bytes_len)
+                _copy_file_span(spot_tmp, out_tmp, 0, spot_bytes_len)
+                out_tmp.seek(0)
+                return out_tmp.read()
 
     def _binary_mask(idx: int) -> np.ndarray:
-        hit = packed.get(idx)
-        if hit is not None:
-            bits = np.unpackbits(hit, count=canvas_width * canvas_height)
-            return bits.view(np.bool_).reshape(canvas_height, canvas_width)
         m = decode_plate_mask_alpha_png(
             ordered[idx].mask_png_bytes,
             expected_width=canvas_width,
@@ -1339,15 +1509,11 @@ def build_print_ready_psd(
         )
         if bool(np.any((m > 0) & (m < 255))):
             raise _SoftMaskFoundError
-        b = m > 0
-        if soft_layer_edges:
-            packed[idx] = np.packbits(b)
-        return b
+        return m > 0
 
     try:
         return _render(_binary_mask)
     except _SoftMaskFoundError:
-        packed.clear()
         labels = _soft_plate_partition(ordered, canvas_width, canvas_height)
         return _render(lambda idx: labels == idx)
 
@@ -1604,7 +1770,7 @@ def _parse_display_info_entries(
 
 
 def _decode_image_data_planes(
-    psd_bytes: bytes,
+    psd_bytes: bytes | memoryview,
     *,
     offset: int,
     channels: int,
@@ -1748,6 +1914,7 @@ def inspect_psd_bytes(psd_bytes: bytes) -> PsdInspectionSummary:
     layer_channels_meta: list[list[tuple[int, int]]] = []
     has_merged_alpha = False
     layer_count = 0
+    psd_view = memoryview(psd_bytes)
 
     if lm_len == 0:
         is_spot_doc = color_mode == PSD_COLOR_MODE_MULTICHANNEL or (
@@ -1821,7 +1988,7 @@ def inspect_psd_bytes(psd_bytes: bytes) -> PsdInspectionSummary:
             bh = bottom - top
             bw = right - left
             for _ch_id, ch_len in ch_meta:
-                ch_blob = psd_bytes[li_pos : li_pos + ch_len]
+                ch_blob = psd_view[li_pos : li_pos + ch_len]
                 if len(ch_blob) != ch_len or len(ch_blob) < 2:
                     raise ValueError("Truncated PSD layer channel payload.")
                 comp_mode = struct.unpack_from(">H", ch_blob, 0)[0]
@@ -1840,7 +2007,7 @@ def inspect_psd_bytes(psd_bytes: bytes) -> PsdInspectionSummary:
 
     offset = lm_end
     _decode_image_data_planes(
-        psd_bytes,
+        psd_view,
         offset=offset,
         channels=channels,
         height=height,

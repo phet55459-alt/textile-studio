@@ -436,6 +436,7 @@ def upscale_label_map(
                 arg[better] = k
             out[oy0:oy1, ox0:ox1] = arg
     _preserve_topology(lbl_all, out, sx, sy, pin=hairline)
+    del hairline
     _clean_fragments(lbl_all, out, sx, sy)
     return out
 
@@ -570,57 +571,96 @@ def _clean_fragments(
     screens = [int(v) for v in np.unique(s) if v >= 0]
     ring_kernel = np.ones((3, 3), np.uint8)
     big = np.iinfo(np.int64).max
+
+    def _clean_screen(lab: int) -> bool:
+        rmin, rmax = oh, -1
+        cmin, cmax = ow, -1
+        for y0 in range(0, oh, 1024):
+            y1 = min(oh, y0 + 1024)
+            chunk = out[y0:y1] == lab
+            ry = np.flatnonzero(chunk.any(axis=1))
+            if ry.size:
+                if y0 + int(ry[0]) < rmin:
+                    rmin = y0 + int(ry[0])
+                if y0 + int(ry[-1]) > rmax:
+                    rmax = y0 + int(ry[-1])
+                cx_idx = np.flatnonzero(chunk.any(axis=0))
+                if int(cx_idx[0]) < cmin:
+                    cmin = int(cx_idx[0])
+                if int(cx_idx[-1]) > cmax:
+                    cmax = int(cx_idx[-1])
+        if rmax < rmin or cmax < cmin:
+            return False
+        by0, by1 = max(0, rmin - 1), min(oh, rmax + 2)
+        bx0, bx1 = max(0, cmin - 1), min(ow, cmax + 2)
+        sel_crop = np.ascontiguousarray(out[by0:by1, bx0:bx1] == lab, dtype=np.uint8)
+        n, occ, st, _c = cv2.connectedComponentsWithStats(sel_crop, connectivity=8)
+        del sel_crop
+        if n <= 1:
+            return False
+        area = st[:, cv2.CC_STAT_AREA].astype(np.int64)
+        area[0] = 0
+        small = area <= limit
+        small[0] = False
+        if not small.any():
+            return False
+
+        src_l = s == lab
+        ns, scc = cv2.connectedComponents(src_l.view(np.uint8), connectivity=8)
+        in_y = (cy >= by0) & (cy < by1)
+        in_x = (cx >= bx0) & (cx < bx1)
+        cy_box = np.clip(cy - by0, 0, occ.shape[0] - 1)
+        cx_box = np.clip(cx - bx0, 0, occ.shape[1] - 1)
+        raw_centre = occ[np.ix_(cy_box, cx_box)]
+        centre_box = np.where(in_y[:, None] & in_x[None, :], raw_centre, 0)
+        del raw_centre
+        centre_cc = centre_box[src_l]
+        del centre_box
+        src_cc = scc[src_l]
+        best = np.zeros(ns, np.int64)
+        np.maximum.at(best, src_cc, area[centre_cc])
+        weakest = np.full(n, big, np.int64)
+        np.minimum.at(weakest, centre_cc, best[src_cc])
+        anchored = np.bincount(centre_cc, minlength=n) > 0
+        frag = small & (~anchored | (weakest > area))
+        grow = small & anchored & ~frag & (area < one_px)
+        local_changed = False
+        if grow.any():
+            gy, gx = np.nonzero(src_l)
+            pick = grow[centre_cc]
+            for y, x in zip(gy[pick].tolist(), gx[pick].tolist(), strict=True):
+                y0 = int(y * sy)
+                x0 = int(x * sx)
+                y1 = min(oh, max(y0 + 1, int((y + 1) * sy)))
+                x1 = min(ow, max(x0 + 1, int((x + 1) * sx)))
+                if y1 - y0 < 3 or x1 - x0 < 3:
+                    continue
+                blk = out[y0:y1, x0:x1]
+                corners = blk[[0, 0, -1, -1], [0, -1, 0, -1]].copy()
+                blk[...] = lab
+                blk[[0, 0, -1, -1], [0, -1, 0, -1]] = corners
+                local_changed = True
+        cw = occ.shape[1]
+        ch = occ.shape[0]
+        for cid in np.nonzero(frag)[0].tolist():
+            x, y, bw, bh = (int(v) for v in st[cid, :4])
+            ya, yb = max(0, y - 1), min(ch, y + bh + 1)
+            xa, xb = max(0, x - 1), min(cw, x + bw + 1)
+            piece = occ[ya:yb, xa:xb] == cid
+            ring = cv2.dilate(piece.view(np.uint8), ring_kernel).view(bool) & ~piece
+            around = out[by0 + ya : by0 + yb, bx0 + xa : bx0 + xb][ring]
+            around = around[around != lab]
+            if around.size == 0:
+                continue
+            vals, counts = np.unique(around, return_counts=True)
+            out[by0 + ya : by0 + yb, bx0 + xa : bx0 + xb][piece] = vals[int(np.argmax(counts))]
+            local_changed = True
+        return local_changed
+
     for _ in range(2):
         changed = False
         for lab in screens:
-            sel = out == lab
-            n, occ, st, _c = cv2.connectedComponentsWithStats(sel.view(np.uint8), connectivity=8)
-            if n <= 1:
-                continue
-            area = st[:, cv2.CC_STAT_AREA].astype(np.int64)
-            area[0] = 0
-            small = area <= limit
-            small[0] = False
-            if not small.any():
-                continue
-            src_l = s == lab
-            ns, scc = cv2.connectedComponents(src_l.view(np.uint8), connectivity=8)
-            centre_cc = occ[np.ix_(cy, cx)][src_l]  # output piece under each source centre
-            src_cc = scc[src_l]
-            best = np.zeros(ns, np.int64)  # largest output piece of every source feature
-            np.maximum.at(best, src_cc, area[centre_cc])
-            weakest = np.full(n, big, np.int64)
-            np.minimum.at(weakest, centre_cc, best[src_cc])
-            anchored = np.bincount(centre_cc, minlength=n) > 0
-            frag = small & (~anchored | (weakest > area))
-            grow = small & anchored & ~frag & (area < one_px)
-            if grow.any():
-                gy, gx = np.nonzero(src_l)
-                pick = grow[centre_cc]
-                for y, x in zip(gy[pick].tolist(), gx[pick].tolist(), strict=True):
-                    y0 = int(y * sy)
-                    x0 = int(x * sx)
-                    y1 = min(oh, max(y0 + 1, int((y + 1) * sy)))
-                    x1 = min(ow, max(x0 + 1, int((x + 1) * sx)))
-                    if y1 - y0 < 3 or x1 - x0 < 3:
-                        continue
-                    blk = out[y0:y1, x0:x1]
-                    corners = blk[[0, 0, -1, -1], [0, -1, 0, -1]].copy()
-                    blk[...] = lab
-                    blk[[0, 0, -1, -1], [0, -1, 0, -1]] = corners
-                    changed = True
-            for cid in np.nonzero(frag)[0].tolist():
-                x, y, bw, bh = (int(v) for v in st[cid, :4])
-                ya, yb = max(0, y - 1), min(oh, y + bh + 1)
-                xa, xb = max(0, x - 1), min(ow, x + bw + 1)
-                piece = occ[ya:yb, xa:xb] == cid
-                ring = cv2.dilate(piece.view(np.uint8), ring_kernel).view(bool) & ~piece
-                around = out[ya:yb, xa:xb][ring]
-                around = around[around != lab]
-                if around.size == 0:
-                    continue
-                vals, counts = np.unique(around, return_counts=True)
-                out[ya:yb, xa:xb][piece] = vals[int(np.argmax(counts))]
+            if _clean_screen(lab):
                 changed = True
         if not changed:
             break
