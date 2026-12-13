@@ -22,6 +22,7 @@ import { useToast } from "@/components/ui/toast";
 import { formatByteSize, formatTimestamp } from "@/features/projects/formatters";
 import {
   ApiClientError,
+  classifyPollingError,
   createExportDownloadLink,
   createRevisionExport,
   getJobExportState,
@@ -188,6 +189,7 @@ export function ExportPanel({
     }
     let cancelled = false;
     let inFlight = false;
+    let consecutiveErrors = 0;
     const timer = window.setInterval(() => {
       if (cancelled || inFlight) {
         return;
@@ -199,6 +201,8 @@ export function ExportPanel({
           if (cancelled) {
             return;
           }
+          consecutiveErrors = 0;
+          setActionError(null);
           setExportState(updated);
           const stillRunning = updated.exports.some(
             (item) => item.status === "queued" || item.status === "running"
@@ -206,8 +210,14 @@ export function ExportPanel({
           if (!stillRunning) {
             onActivityRefreshRef.current?.();
           }
-        } catch {
-          // Keep last rendered state on transient polling issue
+        } catch (err) {
+          consecutiveErrors += 1;
+          const classified = classifyPollingError(err);
+          if (classified.terminal || consecutiveErrors >= 5) {
+            cancelled = true;
+            window.clearInterval(timer);
+            setActionError(classified.message);
+          }
         } finally {
           inFlight = false;
         }

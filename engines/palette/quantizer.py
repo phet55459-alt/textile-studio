@@ -218,11 +218,26 @@ def fast_ciede2000_top_k(
     if n_u == 0 or k_cnt == 0:
         return np.empty((0, keep_k), dtype=np.int32), np.empty((0, keep_k), dtype=np.float64)
 
-    if k_cnt <= pre_candidates or (n_u * k_cnt) <= 120_000:
+    if (n_u * k_cnt) <= 120_000:
         de_mat = ciede2000_distance_matrix(src_lab, pal_lab)
         order = np.argsort(de_mat, axis=1)[:, :keep_k]
         rows = np.arange(n_u)[:, None]
         return order.astype(np.int32), de_mat[rows, order]
+
+    if k_cnt <= pre_candidates:
+        cand_idx = np.empty((n_u, keep_k), dtype=np.int32)
+        cand_de = np.empty((n_u, keep_k), dtype=np.float64)
+        chunk = max(1024, 120_000 // k_cnt)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for s in range(0, n_u, chunk):
+                e = min(n_u, s + chunk)
+                de_mat = ciede2000_distance_matrix(src_lab[s:e], pal_lab)
+                order = np.argsort(de_mat, axis=1)[:, :keep_k]
+                rows = np.arange(e - s)[:, None]
+                cand_idx[s:e] = order.astype(np.int32)
+                cand_de[s:e] = de_mat[rows, order]
+        return cand_idx, cand_de
 
     m_pre = min(k_cnt, max(keep_k, int(pre_candidates)))
     cand_idx = np.empty((n_u, m_pre), dtype=np.int32)
@@ -313,15 +328,10 @@ class StructuralRegionProvider:
         return np.where(visible_mask, seg, -1).astype(np.int32)
 
 
-def compute_fullres_structure_maps(
+def _structure_maps_block(
     rgb: NDArray[np.uint8],
     visible_mask: NDArray[np.bool_],
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-    """
-    Compute full-resolution 3x3 colour range and multi-scale BlackHat/TopHat thin-vein ridges.
-
-    Preserves 1-2 px dark petal veins, metallic highlights, and fine outlines without proxy blur.
-    """
     import cv2
 
     clean = sanitize_transparent_rgb(rgb, visible_mask)
@@ -329,7 +339,10 @@ def compute_fullres_structure_maps(
     k3 = np.ones((3, 3), dtype=np.uint8)
     dil = cv2.dilate(clean, k3)
     ero = cv2.erode(clean, k3)
+    if clean is not rgb:
+        del clean
     local_range = np.max(dil - ero, axis=2).astype(np.float32)
+    del dil, ero
 
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
@@ -341,8 +354,154 @@ def compute_fullres_structure_maps(
         cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, k5),
         cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, k9),
     )
+    del gray
     thin_stroke = np.maximum(blackhat, tophat)
+    del blackhat, tophat
     return local_range, thin_stroke
+
+
+def compute_fullres_structure_maps(
+    rgb: NDArray[np.uint8],
+    visible_mask: NDArray[np.bool_],
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """
+    Compute full-resolution 3x3 colour range and multi-scale BlackHat/TopHat thin-vein ridges.
+
+    Preserves 1-2 px dark petal veins, metallic highlights, and fine outlines without proxy blur.
+    """
+    h, w = rgb.shape[:2]
+    if h * w <= 600_000:
+        return _structure_maps_block(rgb, visible_mask)
+
+    local_range = np.empty((h, w), dtype=np.float32)
+    thin_stroke = np.empty((h, w), dtype=np.float32)
+    pad = 8
+    strip_h = 512
+    for y0 in range(0, h, strip_h):
+        y1 = min(h, y0 + strip_h)
+        sy0, sy1 = max(0, y0 - pad), min(h, y1 + pad)
+        lr_b, ts_b = _structure_maps_block(rgb[sy0:sy1], visible_mask[sy0:sy1])
+        local_range[y0:y1] = lr_b[y0 - sy0 : y1 - sy0]
+        thin_stroke[y0:y1] = ts_b[y0 - sy0 : y1 - sy0]
+        del lr_b, ts_b
+    return local_range, thin_stroke
+
+
+def _extract_structure_bins_tiled(
+    rgb: NDArray[np.uint8],
+    visible_mask: NDArray[np.bool_],
+    active_mask: NDArray[np.bool_],
+    *,
+    region_provider: RegionGuidanceProvider | None,
+) -> tuple[
+    NDArray[np.uint8],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.uint8],
+    NDArray[np.float64],
+]:
+    """
+    Accumulate full-resolution structure-weighted 5-bit colour bins across 512-row tiles.
+
+    Keeps peak RAM under ~35 MiB on 12+ MP images while retaining exact 1-2 px vein
+    and flat-interior weights across every full-res pixel.
+    """
+    n_bins = 32_768
+    bc = np.zeros(n_bins, dtype=np.float64)
+    bw = np.zeros(n_bins, dtype=np.float64)
+    bf = np.zeros(n_bins, dtype=np.float64)
+    bv = np.zeros(n_bins, dtype=np.float64)
+    br = np.zeros(n_bins, dtype=np.float64)
+    bg = np.zeros(n_bins, dtype=np.float64)
+    bb = np.zeros(n_bins, dtype=np.float64)
+    vis_bc = np.zeros(n_bins, dtype=np.float64)
+    vr = np.zeros(n_bins, dtype=np.float64)
+    vg = np.zeros(n_bins, dtype=np.float64)
+    vb = np.zeros(n_bins, dtype=np.float64)
+
+    reg_map_custom: NDArray[np.int32] | None = None
+    if region_provider is not None and type(region_provider) is not StructuralRegionProvider:
+        reg_map_custom = region_provider.segment_regions(rgb, active_mask)
+
+    h = int(rgb.shape[0])
+    pad = 8
+    strip_h = 512
+    for y0 in range(0, h, strip_h):
+        y1 = min(h, y0 + strip_h)
+        sy0, sy1 = max(0, y0 - pad), min(h, y1 + pad)
+        act_strip = active_mask[y0:y1]
+        if np.any(act_strip):
+            lr_b, ts_b = _structure_maps_block(rgb[sy0:sy1], active_mask[sy0:sy1])
+            inner_sl = slice(y0 - sy0, y1 - sy0)
+            v_range = lr_b[inner_sl][act_strip]
+            v_stroke = ts_b[inner_sl][act_strip]
+            del lr_b, ts_b
+
+            is_flat = v_range <= 4.0
+            is_vein = (~is_flat) & (v_stroke >= 14.0)
+            is_aa = (v_range > 10.0) & (~is_vein)
+            w_px = np.ones(v_range.shape[0], dtype=np.float64)
+            w_px[is_flat] = 2.6
+            w_px[is_vein] = 5.5
+            w_px[is_aa] = 0.08
+            if reg_map_custom is not None:
+                reg_vis = reg_map_custom[y0:y1][act_strip]
+                if reg_vis.size > 0 and int(np.max(reg_vis)) > 0:
+                    w_px = np.where(reg_vis >= 0, w_px * 1.15, w_px)
+                del reg_vis
+
+            act_rgb = rgb[y0:y1][act_strip]
+            q_key = (
+                ((act_rgb[:, 0].astype(np.uint16) >> 3) << 10)
+                | ((act_rgb[:, 1].astype(np.uint16) >> 3) << 5)
+                | (act_rgb[:, 2].astype(np.uint16) >> 3)
+            )
+            bc += np.bincount(q_key, minlength=n_bins)
+            bw += np.bincount(q_key, weights=w_px, minlength=n_bins)
+            bf += np.bincount(q_key, weights=is_flat, minlength=n_bins)
+            bv += np.bincount(q_key, weights=is_vein, minlength=n_bins)
+            br += np.bincount(q_key, weights=act_rgb[:, 0] * w_px, minlength=n_bins)
+            bg += np.bincount(q_key, weights=act_rgb[:, 1] * w_px, minlength=n_bins)
+            bb += np.bincount(q_key, weights=act_rgb[:, 2] * w_px, minlength=n_bins)
+            del act_rgb, q_key, w_px, is_flat, is_vein, is_aa, v_range, v_stroke
+
+        vis_strip = visible_mask[y0:y1]
+        if np.any(vis_strip):
+            vis_rgb = rgb[y0:y1][vis_strip]
+            vq_key = (
+                ((vis_rgb[:, 0].astype(np.uint16) >> 3) << 10)
+                | ((vis_rgb[:, 1].astype(np.uint16) >> 3) << 5)
+                | (vis_rgb[:, 2].astype(np.uint16) >> 3)
+            )
+            vis_bc += np.bincount(vq_key, minlength=n_bins)
+            vr += np.bincount(vq_key, weights=vis_rgb[:, 0], minlength=n_bins)
+            vg += np.bincount(vq_key, weights=vis_rgb[:, 1], minlength=n_bins)
+            vb += np.bincount(vq_key, weights=vis_rgb[:, 2], minlength=n_bins)
+            del vis_rgb, vq_key
+
+    nz = bc > 0
+    denom_bw = np.maximum(bw[nz], 1e-6)
+    work_rgb = np.clip(
+        np.rint(
+            np.stack([br[nz] / denom_bw, bg[nz] / denom_bw, bb[nz] / denom_bw], axis=1)
+        ),
+        0,
+        255,
+    ).astype(np.uint8)
+    work_w = bw[nz]
+    work_counts = bc[nz]
+    work_pure = bf[nz] + bv[nz]
+
+    vnz = vis_bc > 0
+    v_den = np.maximum(vis_bc[vnz], 1.0)
+    all_uniq_rgb = np.clip(
+        np.rint(np.stack([vr[vnz] / v_den, vg[vnz] / v_den, vb[vnz] / v_den], axis=1)),
+        0,
+        255,
+    ).astype(np.uint8)
+    all_counts = vis_bc[vnz]
+    return work_rgb, work_w, work_counts, work_pure, all_uniq_rgb, all_counts
 
 
 def estimate_perceptual_target_count(
@@ -401,81 +560,154 @@ def extract_structure_aware_palette(
             f"locked colour count ({len(dedup_locked)})."
         )
 
-    vis_rgb_all = rgb[visible_mask]
-    vis_packed_all = _pack_rgb(vis_rgb_all)
-    all_uniq_packed, all_counts = np.unique(vis_packed_all, return_counts=True)
-    all_uniq_rgb = np.stack(
-        [
-            ((all_uniq_packed >> 16) & 0xFF).astype(np.uint8),
-            ((all_uniq_packed >> 8) & 0xFF).astype(np.uint8),
-            (all_uniq_packed & 0xFF).astype(np.uint8),
-        ],
-        axis=1,
-    )
-
-    if len(all_uniq_rgb) <= (target_colour_count - len(dedup_locked)) and not dedup_locked:
-        order_u = np.lexsort((all_uniq_packed, -all_counts))
-        return [
-            (
-                (int(all_uniq_rgb[i, 0]), int(all_uniq_rgb[i, 1]), int(all_uniq_rgb[i, 2])),
-                int(all_counts[i]),
+    if int(rgb.shape[0] * rgb.shape[1]) > 1_500_000:
+        # Check cleanly in 2 MiB bitset whether this multi-megapixel raster already fits within
+        # target_colour_count (rare vector spot prints), otherwise use tiled 5-bit binning.
+        seen_bits = np.zeros(1 << 24, dtype=np.bool_)
+        h_img = int(rgb.shape[0])
+        for y0 in range(0, h_img, 1024):
+            y1 = min(h_img, y0 + 1024)
+            v_sl = visible_mask[y0:y1]
+            if np.any(v_sl):
+                sub_rgb = rgb[y0:y1][v_sl]
+                p_sub = _pack_rgb(sub_rgb)
+                seen_bits[p_sub] = True
+                del sub_rgb, p_sub
+        exact_cnt = int(np.count_nonzero(seen_bits))
+        if exact_cnt <= (target_colour_count - len(dedup_locked)) and not dedup_locked:
+            exact_packed = np.flatnonzero(seen_bits).astype(np.uint32)
+            del seen_bits
+            ex_counts = np.zeros(exact_packed.shape[0], dtype=np.int64)
+            for y0 in range(0, h_img, 1024):
+                y1 = min(h_img, y0 + 1024)
+                v_sl = visible_mask[y0:y1]
+                if np.any(v_sl):
+                    p_sub = _pack_rgb(rgb[y0:y1][v_sl])
+                    idx_sub = np.searchsorted(exact_packed, p_sub)
+                    ex_counts += np.bincount(idx_sub, minlength=exact_packed.shape[0])
+                    del p_sub, idx_sub
+            order_u = np.lexsort((exact_packed, -ex_counts))
+            return [
+                (
+                    (
+                        int((exact_packed[i] >> 16) & 0xFF),
+                        int((exact_packed[i] >> 8) & 0xFF),
+                        int(exact_packed[i] & 0xFF),
+                    ),
+                    int(ex_counts[i]),
+                )
+                for i in order_u
+            ]
+        del seen_bits
+        work_rgb, work_w, work_counts, work_pure, all_uniq_rgb, all_counts = (
+            _extract_structure_bins_tiled(
+                rgb,
+                visible_mask,
+                active_mask,
+                region_provider=region_provider,
             )
-            for i in order_u
-        ]
-
-    act_rgb = rgb[active_mask]
-    local_range, thin_stroke = compute_fullres_structure_maps(rgb, active_mask)
-    v_range = local_range[active_mask]
-    v_stroke = thin_stroke[active_mask]
-
-    is_flat = v_range <= 4.0
-    is_vein = (~is_flat) & (v_stroke >= 14.0)
-    is_aa = (v_range > 10.0) & (~is_vein)
-
-    w_px = np.ones(len(act_rgb), dtype=np.float32)
-    w_px[is_flat] = 2.6
-    w_px[is_vein] = 5.5
-    w_px[is_aa] = 0.08
-
-    if region_provider is not None:
-        reg_map = region_provider.segment_regions(rgb, active_mask)
-        reg_vis = reg_map[active_mask]
-        if reg_vis.size > 0 and int(np.max(reg_vis)) > 0:
-            # Slightly boost pixels sitting inside coherent segmented regions
-            w_px = np.where(reg_vis >= 0, w_px * 1.15, w_px)
-
-    packed = _pack_rgb(act_rgb)
-    uniq_packed, inv, counts = np.unique(packed, return_inverse=True, return_counts=True)
-    uniq_rgb = np.stack(
-        [
-            ((uniq_packed >> 16) & 0xFF).astype(np.uint8),
-            ((uniq_packed >> 8) & 0xFF).astype(np.uint8),
-            (uniq_packed & 0xFF).astype(np.uint8),
-        ],
-        axis=1,
-    )
-    w_sum = np.bincount(inv, weights=w_px, minlength=len(uniq_packed)).astype(np.float64)
-    flat_counts = np.bincount(inv, weights=is_flat.astype(np.float64), minlength=len(uniq_packed))
-    vein_counts = np.bincount(inv, weights=is_vein.astype(np.float64), minlength=len(uniq_packed))
-
-    if len(uniq_rgb) > 4096:
-        q_rgb = (uniq_rgb >> 3).astype(np.uint32)
-        q_key = (q_rgb[:, 0] << 10) | (q_rgb[:, 1] << 5) | q_rgb[:, 2]
-        _, q_inv = np.unique(q_key, return_inverse=True)
-        n_q = int(q_inv.max()) + 1
-        bc = np.bincount(q_inv, weights=counts, minlength=n_q)
-        bw = np.bincount(q_inv, weights=w_sum, minlength=n_q)
-        bf = np.bincount(q_inv, weights=flat_counts, minlength=n_q)
-        bv = np.bincount(q_inv, weights=vein_counts, minlength=n_q)
-        denom_bw = np.maximum(bw, 1e-6)
-        br = np.bincount(q_inv, weights=uniq_rgb[:, 0] * w_sum, minlength=n_q) / denom_bw
-        bg = np.bincount(q_inv, weights=uniq_rgb[:, 1] * w_sum, minlength=n_q) / denom_bw
-        bb = np.bincount(q_inv, weights=uniq_rgb[:, 2] * w_sum, minlength=n_q) / denom_bw
-        work_rgb = np.clip(np.rint(np.stack([br, bg, bb], axis=1)), 0, 255).astype(np.uint8)
-        work_w, work_counts, work_pure = bw, bc, bf + bv
+        )
     else:
-        work_rgb = uniq_rgb
-        work_w, work_counts, work_pure = w_sum, counts.astype(np.float64), flat_counts + vein_counts
+        vis_rgb_all = rgb[visible_mask]
+        vis_packed_all = _pack_rgb(vis_rgb_all)
+        del vis_rgb_all
+        all_uniq_packed, all_counts_i = np.unique(vis_packed_all, return_counts=True)
+        del vis_packed_all
+        all_counts = all_counts_i.astype(np.float64)
+        all_uniq_rgb = np.stack(
+            [
+                ((all_uniq_packed >> 16) & 0xFF).astype(np.uint8),
+                ((all_uniq_packed >> 8) & 0xFF).astype(np.uint8),
+                (all_uniq_packed & 0xFF).astype(np.uint8),
+            ],
+            axis=1,
+        )
+
+        if len(all_uniq_rgb) <= (target_colour_count - len(dedup_locked)) and not dedup_locked:
+            order_u = np.lexsort((all_uniq_packed, -all_counts_i))
+            return [
+                (
+                    (int(all_uniq_rgb[i, 0]), int(all_uniq_rgb[i, 1]), int(all_uniq_rgb[i, 2])),
+                    int(all_counts_i[i]),
+                )
+                for i in order_u
+            ]
+        del all_uniq_packed, all_counts_i
+
+        act_rgb = rgb[active_mask]
+        local_range, thin_stroke = compute_fullres_structure_maps(rgb, active_mask)
+        v_range = local_range[active_mask]
+        v_stroke = thin_stroke[active_mask]
+        del local_range, thin_stroke
+
+        is_flat = v_range <= 4.0
+        is_vein = (~is_flat) & (v_stroke >= 14.0)
+        is_aa = (v_range > 10.0) & (~is_vein)
+        del v_range, v_stroke
+
+        w_px = np.ones(len(act_rgb), dtype=np.float32)
+        w_px[is_flat] = 2.6
+        w_px[is_vein] = 5.5
+        w_px[is_aa] = 0.08
+        del is_aa
+
+        if region_provider is not None and type(region_provider) is not StructuralRegionProvider:
+            reg_map = region_provider.segment_regions(rgb, active_mask)
+            reg_vis = reg_map[active_mask]
+            del reg_map
+            if reg_vis.size > 0 and int(np.max(reg_vis)) > 0:
+                # Slightly boost pixels sitting inside coherent segmented regions
+                w_px = np.where(reg_vis >= 0, w_px * 1.15, w_px)
+            del reg_vis
+
+        packed = _pack_rgb(act_rgb)
+        del act_rgb
+        uniq_packed, inv, counts = np.unique(packed, return_inverse=True, return_counts=True)
+        del packed
+        uniq_rgb = np.stack(
+            [
+                ((uniq_packed >> 16) & 0xFF).astype(np.uint8),
+                ((uniq_packed >> 8) & 0xFF).astype(np.uint8),
+                (uniq_packed & 0xFF).astype(np.uint8),
+            ],
+            axis=1,
+        )
+        del uniq_packed
+        w_sum = np.bincount(inv, weights=w_px, minlength=len(uniq_rgb)).astype(np.float64)
+        del w_px
+        flat_counts = np.bincount(
+            inv, weights=is_flat.astype(np.float64), minlength=len(uniq_rgb)
+        )
+        vein_counts = np.bincount(
+            inv, weights=is_vein.astype(np.float64), minlength=len(uniq_rgb)
+        )
+        del inv, is_flat, is_vein
+
+        if len(uniq_rgb) > 4096:
+            q_rgb = (uniq_rgb >> 3).astype(np.uint32)
+            q_key = (q_rgb[:, 0] << 10) | (q_rgb[:, 1] << 5) | q_rgb[:, 2]
+            del q_rgb
+            _, q_inv = np.unique(q_key, return_inverse=True)
+            del q_key
+            n_q = int(q_inv.max()) + 1
+            bc = np.bincount(q_inv, weights=counts, minlength=n_q)
+            bw = np.bincount(q_inv, weights=w_sum, minlength=n_q)
+            bf = np.bincount(q_inv, weights=flat_counts, minlength=n_q)
+            bv = np.bincount(q_inv, weights=vein_counts, minlength=n_q)
+            denom_bw = np.maximum(bw, 1e-6)
+            br = np.bincount(q_inv, weights=uniq_rgb[:, 0] * w_sum, minlength=n_q) / denom_bw
+            bg = np.bincount(q_inv, weights=uniq_rgb[:, 1] * w_sum, minlength=n_q) / denom_bw
+            bb = np.bincount(q_inv, weights=uniq_rgb[:, 2] * w_sum, minlength=n_q) / denom_bw
+            work_rgb = np.clip(np.rint(np.stack([br, bg, bb], axis=1)), 0, 255).astype(np.uint8)
+            work_w, work_counts, work_pure = bw, bc, bf + bv
+            del q_inv, uniq_rgb, counts, w_sum, flat_counts, vein_counts
+        else:
+            work_rgb = uniq_rgb
+            work_w, work_counts, work_pure = (
+                w_sum,
+                counts.astype(np.float64),
+                flat_counts + vein_counts,
+            )
 
     work_packed = _pack_rgb(work_rgb)
     order = np.lexsort((work_packed, -work_w))
@@ -610,9 +842,28 @@ def extract_structure_aware_palette(
 
     final_u8 = np.array(dedup, dtype=np.uint8)
     final_lab = srgb_to_lab(final_u8)
-    all_uniq_lab = srgb_to_lab(all_uniq_rgb)
-    nn_idx, _ = fast_ciede2000_top_k(all_uniq_lab, final_lab, top_k=1)
-    pixel_mass = np.bincount(nn_idx[:, 0], weights=all_counts, minlength=len(dedup))
+    if len(all_uniq_rgb) > 65_536:
+        mq_rgb = (all_uniq_rgb >> 3).astype(np.uint32)
+        mq_key = (mq_rgb[:, 0] << 10) | (mq_rgb[:, 1] << 5) | mq_rgb[:, 2]
+        del mq_rgb
+        _, mq_inv = np.unique(mq_key, return_inverse=True)
+        del mq_key
+        n_mq = int(mq_inv.max()) + 1
+        mass_cnt = np.bincount(mq_inv, weights=all_counts, minlength=n_mq)
+        den_mc = np.maximum(mass_cnt, 1.0)
+        mr = np.bincount(mq_inv, weights=all_uniq_rgb[:, 0] * all_counts, minlength=n_mq) / den_mc
+        mg = np.bincount(mq_inv, weights=all_uniq_rgb[:, 1] * all_counts, minlength=n_mq) / den_mc
+        mb = np.bincount(mq_inv, weights=all_uniq_rgb[:, 2] * all_counts, minlength=n_mq) / den_mc
+        mass_rgb = np.clip(np.rint(np.stack([mr, mg, mb], axis=1)), 0, 255).astype(np.uint8)
+        del mq_inv, mr, mg, mb, den_mc
+        mass_lab = srgb_to_lab(mass_rgb)
+        nn_idx, _ = fast_ciede2000_top_k(mass_lab, final_lab, top_k=1)
+        pixel_mass = np.bincount(nn_idx[:, 0], weights=mass_cnt, minlength=len(dedup))
+        del mass_rgb, mass_lab, mass_cnt, nn_idx
+    else:
+        all_uniq_lab = srgb_to_lab(all_uniq_rgb)
+        nn_idx, _ = fast_ciede2000_top_k(all_uniq_lab, final_lab, top_k=1)
+        pixel_mass = np.bincount(nn_idx[:, 0], weights=all_counts, minlength=len(dedup))
 
     # Keep locked colours in place; sort unlocked descending by pixel coverage for layer order.
     locked_items = [(dedup[i], int(pixel_mass[i])) for i in range(min(n_locked, len(dedup)))]

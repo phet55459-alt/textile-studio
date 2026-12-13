@@ -29,6 +29,7 @@ import { useDocumentTitle } from "@/lib/use-document-title";
 import {
   addPaletteEntry,
   ApiClientError,
+  classifyPollingError,
   discardSeparationDraft,
   getAssetPreviewUrl,
   getJob,
@@ -292,6 +293,7 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [step, setStep] = useState<Step | null>(null);
   const [runProgress, setRunProgress] = useState<ProcessingRunItem | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
   const [busy, setBusy] = useState<null | "upload" | "analyse" | "separate">(null);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
@@ -374,10 +376,13 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
   useEffect(() => {
     if (!orgId || !activeRun) {
       setRunProgress(null);
+      setRunError(null);
       return;
     }
+    setRunError(null);
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
+    let consecutiveErrors = 0;
     const kind = activeKind;
     const tick = async () => {
       try {
@@ -385,6 +390,8 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
         if (!alive) {
           return;
         }
+        consecutiveErrors = 0;
+        setRunError(null);
         setRunProgress(run);
         if (!isActive(run)) {
           await refresh();
@@ -395,10 +402,20 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
           }
           return;
         }
-      } catch {
-        // transient: keep polling
+        timer = setTimeout(() => void tick(), 1000);
+      } catch (err) {
+        if (!alive) {
+          return;
+        }
+        consecutiveErrors += 1;
+        const classified = classifyPollingError(err);
+        if (classified.terminal || consecutiveErrors >= 5) {
+          setRunError(classified.message);
+          toast.error(classified.message);
+          return;
+        }
+        timer = setTimeout(() => void tick(), Math.min(4000, 1000 * consecutiveErrors));
       }
-      timer = setTimeout(() => void tick(), 1000);
     };
     timer = setTimeout(() => void tick(), 600);
     return () => {
@@ -414,10 +431,19 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
     if (!orgId || !previewPending) {
       return;
     }
+    let failures = 0;
     const timer = setInterval(() => {
       void getJob(orgId, jobId)
-        .then(setJob)
-        .catch(() => undefined);
+        .then((nextJob) => {
+          failures = 0;
+          setJob(nextJob);
+        })
+        .catch((err) => {
+          failures += 1;
+          if (classifyPollingError(err).terminal || failures >= 5) {
+            clearInterval(timer);
+          }
+        });
     }, 1500);
     return () => clearInterval(timer);
   }, [jobId, orgId, previewPending]);
@@ -451,6 +477,7 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
         return;
       }
       setBusy("analyse");
+      setRunError(null);
       try {
         await startJobAnalysis(orgId, jobId, {
           mode: "quantized",
@@ -702,6 +729,7 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
       return;
     }
     setBusy("separate");
+    setRunError(null);
     setPickTarget(null);
     try {
       if (!palette.is_confirmed) {
@@ -1023,13 +1051,44 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
   } else if (current === "colours") {
     const quality = palette ? matchQuality(palette) : null;
     if (!palette || analysing || busy === "analyse") {
+      const failedRunMsg =
+        !analysing && busy !== "analyse" && analysis?.latest_run?.status === "failed"
+          ? (analysis.latest_run.error_message ?? "Colour detection failed. Try again.")
+          : null;
+      const shownRunError = runError ?? failedRunMsg;
       panel = (
         <>
           <PanelHeading
             title="Finding your inks"
             sub="Every distinct ink in the artwork is detected, including thin outlines and small accents."
           />
-          {analysing || busy === "analyse" ? (
+          {shownRunError ? (
+            <div
+              role="alert"
+              className="mb-4 space-y-3 rounded-xl border border-status-dangerBorder bg-status-dangerBg p-4"
+            >
+              <p className="flex items-start gap-2 text-sm font-medium text-status-dangerText">
+                <AlertTriangleIcon className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{shownRunError}</span>
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {canAnalyze && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={busy !== null}
+                    onClick={() => void runAnalysis("auto")}
+                  >
+                    Retry detection
+                  </Button>
+                )}
+                <Button size="sm" variant="outline" onClick={() => void refresh()}>
+                  Check status
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          {!runError && (analysing || busy === "analyse") ? (
             <ProgressBlock title="Analysing colours" run={runProgress} hint="Reading the artwork" />
           ) : canAnalyze ? (
             <InkCountControl
@@ -1164,8 +1223,16 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
           </div>
         </>
       );
+      const failedSepMsg =
+        !separating &&
+        busy !== "separate" &&
+        separation?.latest_run?.status === "failed" &&
+        !paletteMatchesScreens
+          ? (separation.latest_run.error_message ?? "Screen separation failed. Try again.")
+          : null;
+      const shownFooterErr = separating ? runError : (runError ?? failedSepMsg);
       footer =
-        separating || busy === "separate" ? (
+        !runError && (separating || busy === "separate") ? (
           <ProgressBlock
             title="Separating screens"
             run={runProgress}
@@ -1197,6 +1264,14 @@ export function DesignWorkspace({ jobId }: Readonly<{ jobId: string }>) {
           </div>
         ) : (
           <div className="space-y-2">
+            {shownFooterErr && (
+              <p
+                role="alert"
+                className="rounded-lg border border-status-dangerBorder bg-status-dangerBg px-3 py-2 text-xs text-status-dangerText"
+              >
+                {shownFooterErr}
+              </p>
+            )}
             <Button
               variant="primary"
               fullWidth

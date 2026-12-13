@@ -195,24 +195,14 @@ def detect_chroma_subsampling(file_path: object) -> bool:
         return False
 
 
-def restore_subsampled_chroma(
-    rgb_u8: NDArray[np.uint8], radius: int = 2, eps: float = 12.0
+def _restore_chroma_block(
+    rgb_u8: NDArray[np.uint8], radius: int, eps: float
 ) -> NDArray[np.uint8]:
-    """
-    Rebuild full-resolution chroma from full-resolution luma with a guided filter.
-
-    JPEG 4:2:0 (the default for almost every JPEG export) stores colour at half resolution,
-    so coloured dots and hairlines bleed their colour into the surround while brightness
-    stays sharp. Within a small window a two-ink edge has chroma that is a linear function
-    of luma, so the guided filter (He et al.) re-aligns colour edges with the sharp luma
-    edges. This removes most of the bleed *around* detail (about 15-20% lower dE over a
-    dot or hairline and its halo); colour *inside* features smaller than the 2x2 chroma
-    block was discarded by the encoder and cannot be fully recovered.
-    """
     f = rgb_u8.astype(np.float32)
     y = 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
     cb = -0.168736 * f[:, :, 0] - 0.331264 * f[:, :, 1] + 0.5 * f[:, :, 2]
     cr = 0.5 * f[:, :, 0] - 0.418688 * f[:, :, 1] - 0.081312 * f[:, :, 2]
+    del f
     ks = (2 * radius + 1, 2 * radius + 1)
 
     def box(a: NDArray[np.floating]) -> NDArray[np.float32]:
@@ -234,6 +224,35 @@ def restore_subsampled_chroma(
     g = y - 0.344136 * cb2 - 0.714136 * cr2
     bl = y + 1.772 * cb2
     return np.clip(np.rint(np.stack([r, g, bl], axis=2)), 0, 255).astype(np.uint8)
+
+
+def restore_subsampled_chroma(
+    rgb_u8: NDArray[np.uint8], radius: int = 2, eps: float = 12.0
+) -> NDArray[np.uint8]:
+    """
+    Rebuild full-resolution chroma from full-resolution luma with a guided filter.
+
+    JPEG 4:2:0 (the default for almost every JPEG export) stores colour at half resolution,
+    so coloured dots and hairlines bleed their colour into the surround while brightness
+    stays sharp. Within a small window a two-ink edge has chroma that is a linear function
+    of luma, so the guided filter (He et al.) re-aligns colour edges with the sharp luma
+    edges. This removes most of the bleed *around* detail (about 15-20% lower dE over a
+    dot or hairline and its halo); colour *inside* features smaller than the 2x2 chroma
+    block was discarded by the encoder and cannot be fully recovered.
+    """
+    h, w = rgb_u8.shape[:2]
+    if h * w <= 600_000:
+        return _restore_chroma_block(rgb_u8, radius, eps)
+
+    out = np.empty((h, w, 3), dtype=np.uint8)
+    pad = max(6, radius * 2 + 2)
+    strip_h = 512
+    for y0 in range(0, h, strip_h):
+        y1 = min(h, y0 + strip_h)
+        sy0, sy1 = max(0, y0 - pad), min(h, y1 + pad)
+        block = _restore_chroma_block(rgb_u8[sy0:sy1], radius, eps)
+        out[y0:y1] = block[y0 - sy0 : y1 - sy0]
+    return out
 
 
 def _denoise(
@@ -540,8 +559,11 @@ def _assign_tile(
                 cand_c = np.where(cand_ok, cand, 0).astype(np.intp)
                 data = np.take_along_axis(cost[sel], cand_c, axis=1)
                 data = np.where(cand_ok, data, inf)
-                disagree = (nb[:, None, :] != cand[:, :, None]).astype(np.float32)
-                tot = data + beta * (disagree * ws[:, None, :]).sum(axis=2)
+                ws_sum = ws.sum(axis=1, dtype=np.float32)[:, None]
+                same_w = np.zeros(cand.shape, dtype=np.float32)
+                for nb_i in range(8):
+                    same_w += (nb[:, nb_i : nb_i + 1] == cand) * ws[:, nb_i : nb_i + 1]
+                tot = data + beta * (ws_sum - same_w)
                 pick = np.argmin(tot, axis=1)
                 new_lab = cand[np.arange(sel.size), pick]
                 changed += int(np.count_nonzero(new_lab != labels[sy, sx]))

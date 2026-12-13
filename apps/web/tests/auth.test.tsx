@@ -5,7 +5,11 @@ import { AppShell } from "@/components/app-shell";
 import { ProtectedGate } from "@/components/protected-gate";
 import { AuthProvider } from "@/features/auth/auth-context";
 import LoginPage from "@/app/login/page";
-import { selectOrganization } from "@/services/api-client";
+import {
+  clearRecordedSessionExpiry,
+  recordSessionExpiresAt,
+  selectOrganization,
+} from "@/services/api-client";
 
 const mockReplace = vi.fn();
 const mockPush = vi.fn();
@@ -71,6 +75,7 @@ describe("Phase 3 auth, protected routes, CSRF, and permission-aware UI tests", 
     mockPush.mockReset();
     mockPathname = "/dashboard";
     mockSearchParams = new URLSearchParams();
+    clearRecordedSessionExpiry();
     document.cookie = "ts_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
   });
 
@@ -306,5 +311,42 @@ describe("Phase 3 auth, protected routes, CSRF, and permission-aware UI tests", 
     await waitFor(() => {
       expect(mockReplace).toHaveBeenCalledWith("/login");
     });
+  });
+
+  it("proactively refreshes expired access cookie without hitting /api/v1/me 401 when CSRF session is present", async () => {
+    document.cookie = "ts_csrf=csrf-token-xyz; path=/";
+    recordSessionExpiresAt(new Date(Date.now() - 60_000).toISOString());
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/refresh")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              authenticated: true,
+              session_expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+              me: makeMeResponse({ roleKey: "owner_admin" }),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(new Response(null, { status: 401 }));
+    });
+
+    render(
+      <AuthProvider>
+        <ProtectedGate requiredPermission="org:dashboard:view">
+          <div>Protected Dashboard Content</div>
+        </ProtectedGate>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Protected Dashboard Content")).toBeInTheDocument();
+    });
+    expect(fetchSpy.mock.calls.some((call) => String(call[0]).endsWith("/api/v1/me"))).toBe(false);
+    expect(fetchSpy.mock.calls.some((call) => String(call[0]).endsWith("/api/v1/auth/refresh"))).toBe(
+      true
+    );
   });
 });

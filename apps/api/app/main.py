@@ -23,6 +23,8 @@ from app.core.config import Settings, get_settings
 from app.core.deployment import assert_deployment_settings_valid
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, request_id_ctx
+from app.db.session import build_session_factory, get_cached_engine
+from app.services.tasks.reconciliation import reconcile_interrupted_tasks_on_startup
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,22 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         report = assert_deployment_settings_valid(settings)
         for warning in report.warnings:
             logger.warning("Deployment configuration notice: %s", warning)
+        if settings.app_env != "test" and settings.database_url and settings.database_url.strip():
+            try:
+                engine = get_cached_engine(settings.database_url.strip())
+                session_factory = build_session_factory(engine)
+                with session_factory() as db:
+                    recovered = reconcile_interrupted_tasks_on_startup(db)
+                    if recovered:
+                        logger.warning(
+                            "Marked %d interrupted background task(s) as failed on startup.",
+                            recovered,
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "Skipped startup interrupted-task recovery (%s).",
+                    type(exc).__name__,
+                )
         yield
 
     app = FastAPI(

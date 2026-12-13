@@ -16,6 +16,7 @@ import { formatByteSize } from "@/features/projects/formatters";
 import { cn } from "@/lib/cn";
 import {
   ApiClientError,
+  classifyPollingError,
   createExportDownloadLink,
   createRevisionExport,
   getExportDetail,
@@ -305,6 +306,7 @@ export function ExportStep({
   const [sourceChoice, setSourceChoice] = useState<SourceDpiChoice>("file");
   const [customDpi, setCustomDpi] = useState("300");
   const [current, setCurrent] = useState<ExportRecordItem | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   // Signed links per export. The ready file's Download is a real link to one of these, so the
@@ -428,10 +430,13 @@ export function ExportStep({
         return;
       }
       pollingIdRef.current = exportId;
+      setPollError(null);
       if (pollRef.current) {
         clearTimeout(pollRef.current);
       }
+      let consecutiveErrors = 0;
       const tick = () => {
+        const delayMs = consecutiveErrors > 0 ? Math.min(4000, 1200 * consecutiveErrors) : 1200;
         pollRef.current = setTimeout(async () => {
           if (pollingIdRef.current !== exportId) {
             return;
@@ -441,6 +446,8 @@ export function ExportStep({
             if (pollingIdRef.current !== exportId) {
               return;
             }
+            consecutiveErrors = 0;
+            setPollError(null);
             setCurrent(detail);
             if (
               detail.status === "succeeded" ||
@@ -450,15 +457,25 @@ export function ExportStep({
               finish(detail);
               return;
             }
-          } catch {
-            // keep following: a blip in the connection is not a failed export
+          } catch (err) {
+            if (pollingIdRef.current !== exportId) {
+              return;
+            }
+            consecutiveErrors += 1;
+            const classified = classifyPollingError(err);
+            if (classified.terminal || consecutiveErrors >= 5) {
+              pollingIdRef.current = null;
+              setPollError(classified.message);
+              toast.error(classified.message);
+              return;
+            }
           }
           tick();
-        }, 1200);
+        }, delayMs);
       };
       tick();
     },
-    [finish, organizationId]
+    [finish, organizationId, toast]
   );
 
   // An export still being made when this panel opens (after a reload, or from another tab)
@@ -476,7 +493,8 @@ export function ExportStep({
     }
   }, [exportState, follow, revisionId]);
 
-  const running = current !== null && (current.status === "queued" || current.status === "running");
+  const running =
+    current !== null && !pollError && (current.status === "queued" || current.status === "running");
 
   // Keep a fresh signed link behind the ready file's Download button.
   const readyId =
@@ -563,6 +581,7 @@ export function ExportStep({
       }
       requestedAtRef.current = Date.now();
       setNow(Date.now());
+      setPollError(null);
       setCurrent(created);
       if (created.status === "succeeded" || created.status === "failed") {
         finish(created);
@@ -810,6 +829,15 @@ export function ExportStep({
 
       {/* Pinned to the bottom of the scrolling panel: the main action and its outcome never hide below the fold. */}
       <div className="sticky -bottom-6 z-10 -mx-5 space-y-3 border-t border-border-subtle bg-surface px-5 pb-6 pt-4 shadow-[0_-10px_16px_-14px_rgba(23,23,31,0.25)]">
+        {pollError && (
+          <div
+            role="alert"
+            className="space-y-2 rounded-xl border border-status-dangerBorder bg-status-dangerBg p-3"
+          >
+            <p className="text-sm text-status-dangerText">{pollError}</p>
+          </div>
+        )}
+
         {current && (running || current.status === "failed") && (
           <div
             className="space-y-2 rounded-xl border border-border bg-subtle/60 p-3"

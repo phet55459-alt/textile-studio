@@ -752,35 +752,188 @@ def _extract_histogram_from_arrays(
     )
 
 
+def _extract_quantized_histogram_tiled(
+    rgb: NDArray[np.uint8],
+    alpha: NDArray[np.uint8] | None,
+    *,
+    ignore_transparent: bool,
+    alpha_threshold: int,
+    compute_spot_weights: bool,
+    foreground_mask: NDArray[np.bool_] | None = None,
+) -> tuple[
+    NDArray[np.uint8],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    int,
+    int,
+]:
+    """
+    Tiled 5-bit RGB histogram + 3x3 gradient weighting for >1.5 MP continuous-tone rasters.
+
+    Bounds histogram memory to <=32,768 colour bins (~20 MiB peak on 12+ MP photos)
+    while retaining exact visible/transparent pixel accounting.
+    """
+    n_bins = 32_768
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    total_pixels = h * w
+    bc = np.zeros(n_bins, dtype=np.int64)
+    br = np.zeros(n_bins, dtype=np.int64)
+    bg = np.zeros(n_bins, dtype=np.int64)
+    bb = np.zeros(n_bins, dtype=np.int64)
+    photo_raw = np.zeros(n_bins, dtype=np.float64)
+    spot_raw = np.zeros(n_bins, dtype=np.float64)
+
+    analyzed_pixels = 0
+    transparent_pixels = int(np.count_nonzero(alpha < alpha_threshold)) if alpha is not None else 0
+
+    strip_h = 512
+    for y0 in range(0, h, strip_h):
+        y1 = min(h, y0 + strip_h)
+        if foreground_mask is not None:
+            vis_s = foreground_mask[y0:y1]
+        elif alpha is not None and ignore_transparent:
+            vis_s = alpha[y0:y1] >= alpha_threshold
+        else:
+            vis_s = np.ones((y1 - y0, w), dtype=np.bool_)
+
+        n_vis = int(np.count_nonzero(vis_s))
+        if n_vis == 0:
+            continue
+        analyzed_pixels += n_vis
+        rgb_px = rgb[y0:y1][vis_s]
+        q_key = (
+            ((rgb_px[:, 0].astype(np.uint16) >> 3) << 10)
+            | ((rgb_px[:, 1].astype(np.uint16) >> 3) << 5)
+            | (rgb_px[:, 2].astype(np.uint16) >> 3)
+        )
+        bc += np.bincount(q_key, minlength=n_bins)
+        br += np.bincount(q_key, weights=rgb_px[:, 0], minlength=n_bins).astype(np.int64)
+        bg += np.bincount(q_key, weights=rgb_px[:, 1], minlength=n_bins).astype(np.int64)
+        bb += np.bincount(q_key, weights=rgb_px[:, 2], minlength=n_bins).astype(np.int64)
+
+        alpha_factor: NDArray[np.float64] | None = None
+        if ignore_transparent and alpha is not None:
+            va = alpha[y0:y1][vis_s]
+            alpha_factor = np.where(va >= _OPAQUE_ANCHOR_ALPHA, 1.0, _FRINGE_DOWNWEIGHT)
+            del va
+
+        if compute_spot_weights and h >= 3 and w >= 3:
+            sy0, sy1 = max(0, y0 - 1), min(h, y1 + 1)
+            if alpha is not None and ignore_transparent:
+                clean_s = sanitize_transparent_rgb(rgb[sy0:sy1], alpha[sy0:sy1] >= alpha_threshold)
+            else:
+                clean_s = rgb[sy0:sy1]
+            dil = cv2.dilate(clean_s, _Morph_KERNEL_3X3)
+            ero = cv2.erode(clean_s, _Morph_KERNEL_3X3)
+            if clean_s is not rgb[sy0:sy1]:
+                del clean_s
+            cv2.subtract(dil, ero, dst=dil)
+            del ero
+            range_s = np.max(dil, axis=2)[y0 - sy0 : y1 - sy0]
+            del dil
+            range_px = range_s[vis_s]
+            del range_s
+
+            p_w = np.where(range_px <= 26, 1.0, 0.45)
+            s_w = np.full(n_vis, 0.20, dtype=np.float64)
+            s_w[range_px <= 14] = 3.0
+            s_w[range_px <= 4] = 12.0
+            del range_px
+            if alpha_factor is not None:
+                p_w *= alpha_factor
+                s_w *= alpha_factor
+                del alpha_factor
+            photo_raw += np.bincount(q_key, weights=p_w, minlength=n_bins)
+            spot_raw += np.bincount(q_key, weights=s_w, minlength=n_bins)
+            del p_w, s_w
+        elif alpha_factor is not None:
+            pw_s = np.bincount(q_key, weights=alpha_factor, minlength=n_bins)
+            photo_raw += pw_s
+            spot_raw += pw_s
+            del alpha_factor, pw_s
+        else:
+            bc_f = np.bincount(q_key, minlength=n_bins).astype(np.float64)
+            photo_raw += bc_f
+            spot_raw += bc_f
+            del bc_f
+        del rgb_px, q_key
+
+    if analyzed_pixels == 0:
+        raise PaletteEngineError(
+            code="NO_VISIBLE_COLOURS",
+            message=(
+                "No opaque or visible pixels remain after excluding transparent pixels. "
+                "Disable 'Ignore transparent background' to analyze all pixels."
+            ),
+        )
+    if foreground_mask is None and alpha is not None and ignore_transparent:
+        transparent_pixels = total_pixels - analyzed_pixels
+
+    nz = bc > 0
+    cnt_nz = bc[nz]
+    den = np.maximum(cnt_nz, 1)
+    u_rgb = np.clip(
+        np.rint(np.stack([br[nz] / den, bg[nz] / den, bb[nz] / den], axis=1)),
+        0,
+        255,
+    ).astype(np.uint8)
+    packed = (
+        (u_rgb[:, 0].astype(np.uint32) << 16)
+        | (u_rgb[:, 1].astype(np.uint32) << 8)
+        | u_rgb[:, 2].astype(np.uint32)
+    )
+    order = np.lexsort((packed, -cnt_nz))
+    return (
+        u_rgb[order],
+        cnt_nz[order],
+        photo_raw[nz][order],
+        spot_raw[nz][order],
+        analyzed_pixels,
+        transparent_pixels,
+    )
+
+
 def _count_unique_rgb_fast(
     rgb: NDArray[np.uint8],
     alpha: NDArray[np.uint8] | None,
     *,
     ignore_transparent: bool,
     alpha_threshold: int,
+    foreground_mask: NDArray[np.bool_] | None = None,
 ) -> int:
-    """Count exact unique 24-bit RGB colours in O(N) time without sorting."""
-    if alpha is not None and ignore_transparent:
-        mask = alpha >= alpha_threshold
-        if not np.any(mask):
-            return 0
-        src = rgb[mask]
-        del mask
-    else:
-        src = rgb.reshape(-1, 3)
-        if src.shape[0] == 0:
-            return 0
-
-    packed = src[:, 0].astype(np.uint32)
-    packed <<= 8
-    packed |= src[:, 1]
-    packed <<= 8
-    packed |= src[:, 2]
-    del src
-
+    """Count exact unique 24-bit RGB colours in O(N) time and ~15 MiB via 1024-row strips."""
+    h = int(rgb.shape[0])
     seen = np.zeros(1 << 24, dtype=np.bool_)
-    seen[packed] = True
-    del packed
+    any_visible = False
+    for y0 in range(0, h, 1024):
+        y1 = min(h, y0 + 1024)
+        if foreground_mask is not None:
+            mask = foreground_mask[y0:y1]
+            if not np.any(mask):
+                continue
+            src = rgb[y0:y1][mask]
+        elif alpha is not None and ignore_transparent:
+            mask = alpha[y0:y1] >= alpha_threshold
+            if not np.any(mask):
+                continue
+            src = rgb[y0:y1][mask]
+        else:
+            src = rgb[y0:y1].reshape(-1, 3)
+            if src.shape[0] == 0:
+                continue
+        any_visible = True
+        packed = src[:, 0].astype(np.uint32)
+        packed <<= 8
+        packed |= src[:, 1]
+        packed <<= 8
+        packed |= src[:, 2]
+        del src
+        seen[packed] = True
+        del packed
+
+    if not any_visible:
+        return 0
     count = int(np.count_nonzero(seen))
     del seen
     return count
@@ -868,6 +1021,7 @@ def _refine_quantized_inks(
     chroma_subsampled: bool,
     discover: bool = False,
     target: int | None = None,
+    proxy_pixels: int = _INK_REFINE_PROXY_PIXELS,
 ) -> list[tuple[tuple[int, int, int], int]]:
     """
     Fit the palette to the artwork on a <=1 MP proxy with the rotary spot core.
@@ -894,7 +1048,7 @@ def _refine_quantized_inks(
     )
 
     h, w = rgb.shape[:2]
-    scale = min(1.0, math.sqrt(_INK_REFINE_PROXY_PIXELS / float(max(1, h * w))))
+    scale = min(1.0, math.sqrt(max(40_000, proxy_pixels) / float(max(1, h * w))))
     if scale < 1.0:
         pw, ph = max(16, round(w * scale)), max(16, round(h * scale))
         work = np.asarray(
@@ -1028,22 +1182,50 @@ def _analyze_arrays(
         if mode in ("quantized", "exact")
         else 0.0
     )
-    (
-        unique_rgb,
-        counts,
-        photo_weights,
-        spot_weights,
-        analyzed_pixels,
-        transparent_pixels,
-    ) = _extract_histogram_from_arrays(
-        rgb,
-        alpha,
-        ignore_transparent=ignore_transparent,
-        alpha_threshold=alpha_threshold,
-        compute_spot_weights=bool(mode == "quantized" and auto_colour_count),
-        foreground_mask=foreground_mask,
-    )
-    unique_colour_count = len(unique_rgb)
+    fast_unique: int | None = None
+    if mode == "quantized" and total_pixels > 1_500_000:
+        fast_unique = _count_unique_rgb_fast(
+            rgb,
+            alpha,
+            ignore_transparent=ignore_transparent,
+            alpha_threshold=alpha_threshold,
+            foreground_mask=foreground_mask,
+        )
+
+    if fast_unique is not None and fast_unique > 65_536:
+        (
+            unique_rgb,
+            counts,
+            photo_weights,
+            spot_weights,
+            analyzed_pixels,
+            transparent_pixels,
+        ) = _extract_quantized_histogram_tiled(
+            rgb,
+            alpha,
+            ignore_transparent=ignore_transparent,
+            alpha_threshold=alpha_threshold,
+            compute_spot_weights=bool(mode == "quantized" and auto_colour_count),
+            foreground_mask=foreground_mask,
+        )
+        unique_colour_count = fast_unique
+    else:
+        (
+            unique_rgb,
+            counts,
+            photo_weights,
+            spot_weights,
+            analyzed_pixels,
+            transparent_pixels,
+        ) = _extract_histogram_from_arrays(
+            rgb,
+            alpha,
+            ignore_transparent=ignore_transparent,
+            alpha_threshold=alpha_threshold,
+            compute_spot_weights=bool(mode == "quantized" and auto_colour_count),
+            foreground_mask=foreground_mask,
+        )
+        unique_colour_count = len(unique_rgb)
 
     locked_rgbs: list[tuple[int, int, int]] = []
     if locked_hex_colours:
@@ -1172,6 +1354,15 @@ def _analyze_arrays(
         algorithm_name = QUANTIZED_ALGORITHM_NAME
         algorithm_version = QUANTIZED_ALGORITHM_VERSION
         if refine_inks:
+            refine_proxy_px = (
+                400_000
+                if (
+                    effective_strategy == "photographic"
+                    and total_pixels > 1_500_000
+                    and unique_colour_count > 65_536
+                )
+                else _INK_REFINE_PROXY_PIXELS
+            )
             selected_clusters = _refine_quantized_inks(
                 rgb,
                 visible_mask if foreground_mask is None else (visible_mask & foreground_mask),
@@ -1180,6 +1371,7 @@ def _analyze_arrays(
                 chroma_subsampled=chroma_subsampled,
                 discover=discover_inks,
                 target=None if auto_colour_count else resolved_target,
+                proxy_pixels=refine_proxy_px,
             )
             if auto_colour_count:
                 resolved_target = len(selected_clusters)

@@ -33,6 +33,7 @@ import { cn } from "@/lib/cn";
 import {
   ApiClientError,
   addPaletteEntry,
+  classifyPollingError,
   getJobAnalysisState,
   getProcessingRun,
   mergePaletteEntries,
@@ -305,6 +306,7 @@ export function PalettePanel({
     }
     let cancelled = false;
     let tickInFlight = false;
+    let consecutiveErrors = 0;
 
     const timer = window.setInterval(() => {
       if (cancelled || tickInFlight) {
@@ -317,6 +319,8 @@ export function PalettePanel({
           if (cancelled) {
             return;
           }
+          consecutiveErrors = 0;
+          setRunSubmitError(null);
           setAnalysisState((prev) => (prev ? { ...prev, latest_run: updated } : prev));
           if (updated.status === "succeeded" || updated.status === "failed") {
             cancelled = true;
@@ -346,8 +350,16 @@ export function PalettePanel({
               }
             }
           }
-        } catch {
-          // Next polling tick retries transient read errors cleanly.
+        } catch (err) {
+          consecutiveErrors += 1;
+          const classified = classifyPollingError(err);
+          if (classified.terminal || consecutiveErrors >= 5) {
+            cancelled = true;
+            window.clearInterval(timer);
+            setRunSubmitError(classified.message);
+            setStatusAnnouncement(classified.message);
+            toastRef.current.error(classified.message);
+          }
         } finally {
           tickInFlight = false;
         }

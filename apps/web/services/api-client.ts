@@ -60,8 +60,8 @@ import type { AnalysisMode, ExtractionStrategy } from "@/types/api";
 /** Typed client error preserving structured backend error codes safely. */
 export class ApiClientError extends Error {
   readonly statusCode: number;
-  readonly code: string;
-  readonly requestId: string | null;
+  public readonly code: string;
+  public readonly requestId: string | null;
 
   constructor(options: {
     message: string;
@@ -77,13 +77,109 @@ export class ApiClientError extends Error {
   }
 }
 
+export function classifyPollingError(err: unknown): { terminal: boolean; message: string } {
+  if (err instanceof ApiClientError) {
+    if (err.statusCode === 401) {
+      return { terminal: true, message: "Your session has expired. Sign in again." };
+    }
+    if (err.statusCode === 403) {
+      return {
+        terminal: true,
+        message: "You do not have permission to view this operation.",
+      };
+    }
+    if (err.statusCode === 404) {
+      return { terminal: true, message: "This operation record could not be found." };
+    }
+    if (err.statusCode >= 500 || err.statusCode === 0) {
+      return {
+        terminal: false,
+        message:
+          "The processing service is temporarily unavailable (gateway/server error). Check status or retry.",
+      };
+    }
+    return { terminal: true, message: err.message };
+  }
+  return {
+    terminal: false,
+    message: "Unable to reach the processing service. Check your connection and retry.",
+  };
+}
+
 type SessionExpiredListener = () => void;
 
 let onSessionExpiredListener: SessionExpiredListener | null = null;
-let refreshInFlight: Promise<boolean> | null = null;
+let refreshInFlight: Promise<AuthActionResponse | null> | null = null;
+let inMemorySessionExpiryMs: number | null = null;
+const SESSION_EXPIRY_STORAGE_KEY = "ts_session_exp_ms";
 
 export function registerSessionExpiredHandler(handler: SessionExpiredListener | null): void {
   onSessionExpiredListener = handler;
+}
+
+export function hasCsrfCookie(): boolean {
+  return readCookie("ts_csrf") !== null;
+}
+
+export function getRecordedSessionExpiryMs(): number | null {
+  if (inMemorySessionExpiryMs !== null) {
+    return inMemorySessionExpiryMs;
+  }
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const storage = window.localStorage;
+    if (!storage || typeof storage.getItem !== "function") {
+      return null;
+    }
+    const raw = storage.getItem(SESSION_EXPIRY_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      inMemorySessionExpiryMs = parsed;
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function recordSessionExpiresAt(isoTimestamp: string | null | undefined): number | null {
+  const parsed = isoTimestamp ? Date.parse(isoTimestamp) : Number.NaN;
+  const expiryMs = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  if (expiryMs !== null) {
+    inMemorySessionExpiryMs = expiryMs;
+  }
+  if (typeof window !== "undefined" && expiryMs !== null) {
+    try {
+      const storage = window.localStorage;
+      if (storage && typeof storage.setItem === "function") {
+        storage.setItem(SESSION_EXPIRY_STORAGE_KEY, String(expiryMs));
+      }
+    } catch {
+      // Ignore storage quota or restricted-mode errors cleanly.
+    }
+  }
+  return expiryMs;
+}
+
+export function clearRecordedSessionExpiry(): void {
+  inMemorySessionExpiryMs = null;
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    const storage = window.localStorage;
+    if (storage && typeof storage.removeItem === "function") {
+      storage.removeItem(SESSION_EXPIRY_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage cleanup errors cleanly.
+  }
 }
 
 function readCookie(name: string): string | null {
@@ -120,7 +216,7 @@ function isMutationMethod(method: string | undefined): boolean {
   return upper === "POST" || upper === "PUT" || upper === "PATCH" || upper === "DELETE";
 }
 
-async function tryRefreshSession(): Promise<boolean> {
+export async function refreshAuthSession(): Promise<AuthActionResponse | null> {
   if (refreshInFlight) {
     return refreshInFlight;
   }
@@ -137,14 +233,31 @@ async function tryRefreshSession(): Promise<boolean> {
         },
         cache: "no-store",
       });
-      return resp.ok;
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          clearRecordedSessionExpiry();
+        }
+        return null;
+      }
+      const data = (await resp.json().catch(() => null)) as AuthActionResponse | null;
+      if (data?.session_expires_at) {
+        recordSessionExpiresAt(data.session_expires_at);
+      } else {
+        recordSessionExpiresAt(new Date(Date.now() + 25 * 60_000).toISOString());
+      }
+      return data ?? ({ authenticated: true } as AuthActionResponse);
     } catch {
-      return false;
+      return null;
     } finally {
       refreshInFlight = null;
     }
   })();
   return refreshInFlight;
+}
+
+async function tryRefreshSession(): Promise<boolean> {
+  const result = await refreshAuthSession();
+  return result !== null;
 }
 
 async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = true): Promise<T> {
@@ -174,12 +287,13 @@ async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = t
     });
   }
 
+  let attemptedRefresh = false;
   if (response.status === 401 && allowRefresh && !normalizedPath.startsWith("/api/v1/auth/")) {
     const refreshed = await tryRefreshSession();
     if (refreshed) {
       return requestJson<T>(path, init, false);
     }
-    onSessionExpiredListener?.();
+    attemptedRefresh = true;
   }
 
   let parsedBody: unknown = null;
@@ -193,12 +307,25 @@ async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = t
   }
 
   if (!response.ok) {
-    if (isErrorEnvelope(parsedBody)) {
+    const envelopeError = isErrorEnvelope(parsedBody) ? parsedBody.error : null;
+    if (response.status === 401) {
+      clearRecordedSessionExpiry();
+      const errCode = envelopeError?.code ?? `HTTP_${response.status}`;
+      const isExplicitSessionExpiry =
+        errCode === "SESSION_EXPIRED" || errCode === "SESSION_REVOKED";
+      if (
+        attemptedRefresh &&
+        (isExplicitSessionExpiry || normalizedPath !== "/api/v1/me")
+      ) {
+        onSessionExpiredListener?.();
+      }
+    }
+    if (envelopeError) {
       throw new ApiClientError({
-        message: parsedBody.error.message,
+        message: envelopeError.message,
         statusCode: response.status,
-        code: parsedBody.error.code,
-        requestId: parsedBody.error.request_id ?? null,
+        code: envelopeError.code,
+        requestId: envelopeError.request_id ?? null,
       });
     }
     throw new ApiClientError({
@@ -223,11 +350,13 @@ export async function login(payload: {
   email: string;
   password: string;
 }): Promise<AuthActionResponse> {
-  return requestJson<AuthActionResponse>(
+  const res = await requestJson<AuthActionResponse>(
     "/api/v1/auth/login",
     { method: "POST", body: JSON.stringify(payload) },
     false
   );
+  recordSessionExpiresAt(res.session_expires_at);
+  return res;
 }
 
 export async function register(payload: {
@@ -236,15 +365,23 @@ export async function register(payload: {
   password: string;
   organization_name?: string;
 }): Promise<RegisterResponse> {
-  return requestJson<RegisterResponse>(
+  const res = await requestJson<RegisterResponse>(
     "/api/v1/auth/register",
     { method: "POST", body: JSON.stringify(payload) },
     false
   );
+  if (res.authenticated) {
+    recordSessionExpiresAt(new Date(Date.now() + 25 * 60_000).toISOString());
+  }
+  return res;
 }
 
 export async function logout(): Promise<{ status: string }> {
-  return requestJson<{ status: string }>("/api/v1/auth/logout", { method: "POST" }, false);
+  try {
+    return await requestJson<{ status: string }>("/api/v1/auth/logout", { method: "POST" }, false);
+  } finally {
+    clearRecordedSessionExpiry();
+  }
 }
 
 export async function getMe(): Promise<CurrentUserResponse> {

@@ -177,11 +177,31 @@ def evaluate_palette_quality_summary(
             warnings=("Palette contains no extracted swatches.",),
         )
 
-    u_lab = srgb_to_lab(unique_rgb)
+    eval_rgb = unique_rgb
+    eval_counts = counts
+    if len(unique_rgb) > 65_536:
+        # Bin millions of photographic/gradient shades into <=32,768 weighted 5-bit bins so
+        # CIEDE2000 evaluation runs in milliseconds and <10 MiB while keeping exact counts sum.
+        q_rgb = (unique_rgb >> 3).astype(np.uint32)
+        q_key = (q_rgb[:, 0] << 10) | (q_rgb[:, 1] << 5) | q_rgb[:, 2]
+        del q_rgb
+        _, q_inv = np.unique(q_key, return_inverse=True)
+        del q_key
+        n_q = int(q_inv.max()) + 1
+        bc_f = np.bincount(q_inv, weights=counts, minlength=n_q)
+        den = np.maximum(bc_f, 1.0)
+        br = np.bincount(q_inv, weights=unique_rgb[:, 0] * counts, minlength=n_q) / den
+        bg = np.bincount(q_inv, weights=unique_rgb[:, 1] * counts, minlength=n_q) / den
+        bb = np.bincount(q_inv, weights=unique_rgb[:, 2] * counts, minlength=n_q) / den
+        eval_rgb = np.clip(np.rint(np.stack([br, bg, bb], axis=1)), 0, 255).astype(np.uint8)
+        eval_counts = np.rint(bc_f).astype(np.int64)
+        del q_inv, bc_f, br, bg, bb, den
+
+    u_lab = srgb_to_lab(eval_rgb)
     p_lab = srgb_to_lab(palette_rgb)
     _, de_vals = assign_pixels_ciede2000(u_lab, p_lab)
 
-    counts_f = counts.astype(np.float64)
+    counts_f = eval_counts.astype(np.float64)
     total = float(np.sum(counts_f)) or 1.0
     mean_de = round(float(np.sum(de_vals * counts_f) / total), 2)
     max_de = round(float(np.max(de_vals)), 2)
@@ -217,7 +237,7 @@ def evaluate_palette_quality_summary(
         status = "warning"
         recommended = _estimate_recommended_target_count_from_lab(
             u_lab,
-            counts,
+            eval_counts,
             de_vals,
             current_count=len(palette_rgb),
             max_target_colours=min(max_target_colours, 16),

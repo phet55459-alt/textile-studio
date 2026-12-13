@@ -679,4 +679,60 @@ describe("Studio: one-step designs, simple workspace, print-ready export presets
     });
     expect(screen.getByRole("heading", { name: "Finding your inks" })).toBeInTheDocument();
   });
+
+  it("shows failed analysis error banner and stops polling after repeated 502 responses", async () => {
+    const failedRun = {
+      id: "run-failed",
+      status: "failed",
+      error_message: "Background processing was interrupted by a server restart.",
+    };
+    mockApi({
+      "GET /api/v1/organizations/org-1/jobs/job-1$": () =>
+        json(makeJob({ source_asset_id: "asset-1", source_asset: SOURCE_ASSET })),
+      "GET /api/v1/organizations/org-1/jobs/job-1/analysis$": () =>
+        json({ ...makeAnalysisState(null, [failedRun]), latest_run: failedRun }),
+      "GET /api/v1/organizations/org-1/jobs/job-1/separations$": () =>
+        json({ job_id: "job-1", latest_run: null, recent_runs: [], active_separation_set: null }),
+    });
+
+    renderWithProviders(<DesignWorkspace jobId="job-1" />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Background processing was interrupted by a server restart.");
+    expect(screen.getByRole("button", { name: "Retry detection" })).toBeInTheDocument();
+  });
+
+  it("stops processing-run polling after consecutive 502 gateway errors and displays a safe error", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const activeRun = { id: "run-502", status: "running", progress_percent: 45 };
+      const calls = mockApi({
+        "GET /api/v1/organizations/org-1/jobs/job-1$": () =>
+          json(makeJob({ source_asset_id: "asset-1", source_asset: SOURCE_ASSET })),
+        "GET /api/v1/organizations/org-1/jobs/job-1/analysis$": () =>
+          json({ ...makeAnalysisState(null, [activeRun]), latest_run: activeRun }),
+        "GET /api/v1/organizations/org-1/jobs/job-1/separations$": () =>
+          json({ job_id: "job-1", latest_run: null, recent_runs: [], active_separation_set: null }),
+        "GET /api/v1/organizations/org-1/processing-runs/run-502$": () =>
+          new Response("Bad Gateway", { status: 502 }),
+      });
+
+      renderWithProviders(<DesignWorkspace jobId="job-1" />);
+
+      expect(await screen.findByText("Analysing colours")).toBeInTheDocument();
+
+      await vi.advanceTimersByTimeAsync(12_000);
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "The processing service is temporarily unavailable"
+        );
+      });
+      const pollCalls = calls.filter((c) => c.url.endsWith("/processing-runs/run-502"));
+      expect(pollCalls).toHaveLength(5);
+      expect(screen.queryByText("Analysing colours")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

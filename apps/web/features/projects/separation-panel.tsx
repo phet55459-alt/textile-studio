@@ -15,6 +15,7 @@ import { PlateEditorWorkspace } from "@/features/projects/plate-editor-workspace
 import {
   ApiClientError,
   cancelSeparationRun,
+  classifyPollingError,
   getJobSeparationState,
   getSeparationSetDetail,
   retrySeparationRun,
@@ -188,6 +189,7 @@ export function SeparationPanel({
     }
     let cancelled = false;
     let inFlight = false;
+    let consecutiveErrors = 0;
     const timer = window.setInterval(() => {
       if (cancelled || inFlight) {
         return;
@@ -199,6 +201,8 @@ export function SeparationPanel({
           if (cancelled) {
             return;
           }
+          consecutiveErrors = 0;
+          setSubmitError(null);
           setSepState(updated);
           if (
             updated.latest_run &&
@@ -222,8 +226,16 @@ export function SeparationPanel({
             }
             onActivityRefreshRef.current?.();
           }
-        } catch {
-          // Transient polling errors retry next tick cleanly.
+        } catch (err) {
+          consecutiveErrors += 1;
+          const classified = classifyPollingError(err);
+          if (classified.terminal || consecutiveErrors >= 5) {
+            cancelled = true;
+            window.clearInterval(timer);
+            setSubmitError(classified.message);
+            setStatusMessage(classified.message);
+            toastRef.current.error(classified.message);
+          }
         } finally {
           inFlight = false;
         }

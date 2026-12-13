@@ -58,7 +58,7 @@ function LoginFormContent() {
 
     try {
       const res = await login({ email, password });
-      setAuthenticatedUser(res.me);
+      setAuthenticatedUser(res.me, res.session_expires_at);
       if (res.me.memberships.length > 1 && !res.me.active_organization_id) {
         router.replace("/workspaces/select");
       } else {

@@ -22,6 +22,11 @@ _TASK_TIMEOUT_CODE = "TASK_TIMEOUT"
 _TASK_TIMEOUT_MESSAGE = (
     "Background task timed out or was interrupted before completion. Retry when ready."
 )
+_PROCESS_INTERRUPTED_CODE = "PROCESS_INTERRUPTED"
+_PROCESS_INTERRUPTED_MESSAGE = (
+    "Background processing was interrupted by a server restart before completing. "
+    "Retry when ready."
+)
 
 _TASK_AUDIT_FAILURE_ACTION: dict[ProcessingTaskType, AuditAction] = {
     ProcessingTaskType.ANALYZE_PALETTE: AuditAction.ANALYSIS_FAILED,
@@ -132,6 +137,72 @@ def reconcile_stale_tasks(
             exp.status = ProcessingStatus.FAILED
             exp.completed_at = now
             changed += 1
+
+    if changed > 0:
+        db.commit()
+
+    return changed
+
+
+def reconcile_interrupted_tasks_on_startup(db: Session) -> int:
+    """
+    Fail any in-process QUEUED or RUNNING tasks orphaned by a previous server shutdown/crash.
+
+    Because BackgroundTasks execute inside the API worker process, no queued or running
+    record present at container boot can still have a live worker attached.
+    """
+    now = utcnow()
+    changed = 0
+
+    runs = list(
+        db.scalars(
+            select(ProcessingRun).where(
+                ProcessingRun.status.in_([ProcessingStatus.QUEUED, ProcessingStatus.RUNNING])
+            )
+        ).all()
+    )
+    for run in runs:
+        run.status = ProcessingStatus.FAILED
+        run.progress_stage = "failed"
+        run.error_code = _PROCESS_INTERRUPTED_CODE
+        run.error_message = _PROCESS_INTERRUPTED_MESSAGE
+        run.completed_at = now
+        changed += 1
+        action = _TASK_AUDIT_FAILURE_ACTION.get(run.task_type)
+        if action is not None:
+            record_audit_event(
+                db,
+                organization_id=run.organization_id,
+                actor_user_id=run.created_by_id,
+                actor_type=AuditActorType.SYSTEM,
+                action=action,
+                entity_type="processing_run",
+                entity_id=run.id,
+                outcome=AuditOutcome.FAILURE,
+                metadata={
+                    "job_id": str(run.job_id),
+                    "task_type": run.task_type.value,
+                    "error_code": _PROCESS_INTERRUPTED_CODE,
+                },
+            )
+
+    exports = list(
+        db.scalars(
+            select(Export).where(
+                Export.status.in_([ProcessingStatus.QUEUED, ProcessingStatus.RUNNING])
+            )
+        ).all()
+    )
+    for exp in exports:
+        cfg = dict(exp.settings_json or {})
+        cfg["deliverable"] = {
+            "error_code": _PROCESS_INTERRUPTED_CODE,
+            "error_message": _PROCESS_INTERRUPTED_MESSAGE,
+        }
+        exp.settings_json = cfg
+        exp.status = ProcessingStatus.FAILED
+        exp.completed_at = now
+        changed += 1
 
     if changed > 0:
         db.commit()

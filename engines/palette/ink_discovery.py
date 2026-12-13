@@ -186,6 +186,9 @@ def _prune(
     fy, fx = fy[::step], fx[::step]
     d_flat = np.linalg.norm(lab[fy, fx][:, None, :] - ink_lab[None], axis=2)
     ey, ex = np.nonzero(~flat & (lbl >= 0))
+    edge_step = ey.size // 200_000 + 1 if ey.size > 200_000 else 1
+    if edge_step > 1:
+        ey, ex = ey[::edge_step], ex[::edge_step]
     k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
     def edge_value(i: int, idx: NDArray[np.int64]) -> float:
@@ -206,7 +209,7 @@ def _prune(
                 alt = np.minimum(
                     alt, _blend_distance(prgb, pe, ink_rgb[neigh[a_i]], ink_rgb[neigh[b_i]])
                 )
-        return float(np.count_nonzero(alt > edge_de))
+        return float(np.count_nonzero(alt > edge_de)) * edge_step
 
     while True:
         idx = np.nonzero(alive)[0]

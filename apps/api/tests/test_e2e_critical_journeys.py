@@ -48,6 +48,7 @@ from app.models import (
 )
 from app.services.storage.backend import LocalStorageBackend, PrivateStorageBackend
 from app.services.tasks.dispatcher import TaskDispatcher, get_task_dispatcher
+from app.services.tasks.reconciliation import reconcile_interrupted_tasks_on_startup
 
 
 def _make_spot_png_bytes(width: int = 36, height: int = 24) -> bytes:
@@ -823,3 +824,68 @@ def test_secret_redaction_for_signed_urls_tokens_and_tampered_download(
     )
     assert dl_fail.status_code == 404
     assert settings.auth_secret.get_secret_value() not in dl_fail.text
+
+
+def test_startup_reconcile_marks_interrupted_runs_and_exports_failed(tmp_path: Path) -> None:
+    """Server-boot recovery transitions orphaned queued/running jobs into failed cleanly."""
+    dispatcher = _QueuedOnlyDispatcher()
+    app, sf, password, orgs, _, _, engine = _build_env(
+        tmp_path,
+        dispatcher=dispatcher,
+    )
+    try:
+        org_id = str(orgs["a"].id)
+        client, csrf = _login(app, "prepress@alpha.test", password)
+        proj = client.post(
+            f"/api/v1/organizations/{org_id}/projects",
+            json={"name": "Startup Recovery"},
+            headers={"X-CSRF-Token": csrf},
+        ).json()
+        job = client.post(
+            f"/api/v1/organizations/{org_id}/projects/{proj['id']}/jobs",
+            json={"name": "Crashed Run"},
+            headers={"X-CSRF-Token": csrf},
+        ).json()
+        job_id = job["id"]
+
+        client.post(
+            f"/api/v1/organizations/{org_id}/jobs/{job_id}/artwork",
+            files={"file": ("spot.png", _make_spot_png_bytes(24, 16), "image/png")},
+            headers={"X-CSRF-Token": csrf},
+        )
+        ana_req = client.post(
+            f"/api/v1/organizations/{org_id}/jobs/{job_id}/analysis",
+            json={"mode": "exact"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert ana_req.status_code == 202
+        ana_run_id = uuid.UUID(ana_req.json()["id"])
+
+        with sf() as s:
+            run = s.scalar(select(ProcessingRun).where(ProcessingRun.id == ana_run_id))
+            assert run is not None
+            run.status = ProcessingStatus.RUNNING
+            run.progress_stage = "analyzing_colours"
+            s.commit()
+
+        with sf() as s:
+            recovered = reconcile_interrupted_tasks_on_startup(s)
+            assert recovered == 1
+
+        polled = client.get(f"/api/v1/organizations/{org_id}/processing-runs/{ana_run_id}")
+        assert polled.status_code == 200
+        body = polled.json()
+        assert body["status"] == "failed"
+        assert body["progress_stage"] == "failed"
+        assert body["error_code"] == "PROCESS_INTERRUPTED"
+        assert "interrupted by a server restart" in body["error_message"]
+        assert body["completed_at"] is not None
+
+        retried = client.post(
+            f"/api/v1/organizations/{org_id}/processing-runs/{ana_run_id}/retry",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert retried.status_code == 202
+    finally:
+        engine.dispose()
+        get_rate_limiter().reset()

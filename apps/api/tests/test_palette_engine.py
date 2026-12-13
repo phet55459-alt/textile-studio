@@ -590,3 +590,39 @@ def test_motif_saliency_and_border_backdrop_and_halftone_and_error_heatmap(
     )
     assert total_vis == res_nobg.metadata.analyzed_pixels
     assert sum(cov for _, _, cov in recounted) == pytest.approx(100.0, abs=0.2)
+
+
+def test_chunked_ciede2000_top_k_and_tiled_chroma_restore_match_reference() -> None:
+    """Chunked small-k CIEDE2000 lookup and tiled chroma restoration preserve numerical fidelity."""
+    import numpy as np
+    from engines.palette.quantizer import (
+        ciede2000_distance_matrix,
+        fast_ciede2000_top_k,
+        srgb_to_lab,
+    )
+    from engines.separation.spot_separation import (
+        _restore_chroma_block,
+        restore_subsampled_chroma,
+    )
+
+    rng = np.random.default_rng(17)
+    # 35,000 rows x 4 inks forces the chunked small-k path (>120,000 comparisons).
+    src_u8 = rng.integers(0, 256, size=(35_000, 3), dtype=np.uint8)
+    pal_u8 = np.array(
+        [[24, 54, 111], [184, 154, 88], [186, 36, 52], [244, 241, 232]],
+        dtype=np.uint8,
+    )
+    src_lab = srgb_to_lab(src_u8)
+    pal_lab = srgb_to_lab(pal_u8)
+    idx, dist = fast_ciede2000_top_k(src_lab, pal_lab, top_k=2)
+    ref_mat = ciede2000_distance_matrix(src_lab, pal_lab)
+    ref_order = np.argsort(ref_mat, axis=1)[:, :2]
+    assert np.array_equal(idx, ref_order)
+    assert np.allclose(dist, np.take_along_axis(ref_mat, ref_order, axis=1), atol=1e-9)
+
+    # 800x800 (>600k pixels) activates tiled strip chroma restoration.
+    tile_rgb = rng.integers(20, 230, size=(800, 800, 3), dtype=np.uint8)
+    tiled = restore_subsampled_chroma(tile_rgb)
+    untiled = _restore_chroma_block(tile_rgb, 2, 12.0)
+    assert tiled.shape == untiled.shape == (800, 800, 3)
+    assert int(np.max(np.abs(tiled.astype(np.int16) - untiled.astype(np.int16)))) <= 1
