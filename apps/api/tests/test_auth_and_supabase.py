@@ -612,3 +612,111 @@ def test_email_confirmation_redirect_resend_audit_reason_and_no_duplicate_worksp
     finally:
         engine.dispose()
         get_rate_limiter().reset()
+
+
+def test_per_email_rate_limits_protect_across_rotating_ips_and_duplicate_local_signup(
+    tmp_path: Path,
+) -> None:
+    """Per-email limits block repeated register/resend/login bursts even from different IPs."""
+    get_rate_limiter().reset()
+    db_file = tmp_path / "per_email_rl.db"
+    engine = build_engine(f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(engine)
+    sf = build_session_factory(engine)
+    with sf() as s:
+        seed_role_catalog(s)
+        s.commit()
+
+    settings = Settings(
+        app_env="test",
+        auth_provider="local",
+        allow_self_registration=True,
+        auth_rate_limit_requests=20,
+        auth_rate_limit_window_seconds=60,
+        auth_email_register_limit=2,
+        auth_email_register_window_seconds=300,
+        auth_email_resend_limit=2,
+        auth_email_resend_window_seconds=120,
+        cookie_secure=False,
+    )
+    app = create_app(settings)
+
+    def _override_db() -> Generator[Session, None, None]:
+        with sf() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    try:
+        with TestClient(app) as client:
+            # 1. New local signup succeeds; duplicate email returns 409; 3rd from new IP hits 429
+            r1 = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "dup-check@studio.test",
+                    "full_name": "Dup Check",
+                    "password": "StrongPassword123!",
+                },
+                headers={"X-Forwarded-For": "203.0.113.1"},
+            )
+            assert r1.status_code == 201
+            r2 = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "dup-check@studio.test",
+                    "full_name": "Dup Check",
+                    "password": "StrongPassword123!",
+                },
+                headers={"X-Forwarded-For": "203.0.113.2"},
+            )
+            assert r2.status_code == 409
+            assert r2.json()["error"]["code"] == "ACCOUNT_EXISTS"
+
+            r3 = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "dup-check@studio.test",
+                    "full_name": "Dup Check",
+                    "password": "StrongPassword123!",
+                },
+                headers={"X-Forwarded-For": "203.0.113.3"},
+            )
+            assert r3.status_code == 429
+            assert r3.headers.get("Retry-After") is not None
+
+            # 2. Password hash is stored as salted scrypt (never plaintext)
+            with sf() as s:
+                user_row = s.scalar(select(User).where(User.email == "dup-check@studio.test"))
+                assert user_row is not None
+                assert user_row.password_hash is not None
+                assert user_row.password_hash.startswith("scrypt$")
+                assert "StrongPassword123!" not in user_row.password_hash
+
+            # 3. Per-email resend limit blocks 3rd attempt even across rotating IPs
+            assert (
+                client.post(
+                    "/api/v1/auth/resend-confirmation",
+                    json={"email": "dup-check@studio.test"},
+                    headers={"X-Forwarded-For": "203.0.113.10"},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    "/api/v1/auth/resend-confirmation",
+                    json={"email": "dup-check@studio.test"},
+                    headers={"X-Forwarded-For": "203.0.113.11"},
+                ).status_code
+                == 200
+            )
+            resend_blocked = client.post(
+                "/api/v1/auth/resend-confirmation",
+                json={"email": "dup-check@studio.test"},
+                headers={"X-Forwarded-For": "203.0.113.12"},
+            )
+            assert resend_blocked.status_code == 429
+            assert resend_blocked.headers.get("Retry-After") is not None
+    finally:
+        engine.dispose()
+        get_rate_limiter().reset()

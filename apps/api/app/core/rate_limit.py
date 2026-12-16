@@ -1,5 +1,6 @@
 """Thread-safe sliding-window rate limiter for sensitive authentication endpoints."""
 
+import hashlib
 import math
 import threading
 import time
@@ -91,3 +92,20 @@ def rate_limit(
         )
 
     return _dependency
+
+
+def enforce_email_rate_limit(
+    bucket_name: str,
+    *,
+    email: str,
+    limit: int,
+    window_seconds: int,
+) -> None:
+    """Apply per-account sliding-window protection keyed by a SHA-256 hash (no raw PII)."""
+    normalized = email.strip().lower()
+    email_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+    _rate_limiter.check_and_consume(
+        f"{bucket_name}:email:{email_hash}",
+        limit=limit,
+        window_seconds=window_seconds,
+    )

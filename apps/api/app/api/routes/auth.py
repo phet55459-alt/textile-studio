@@ -19,7 +19,7 @@ from app.api.dependencies.auth import (
 from app.core.config import Settings, get_settings
 from app.core.enums import AuditAction, AuditActorType, AuditOutcome, MembershipStatus, OrgRole
 from app.core.errors import AppError, ForbiddenError, UnauthorizedError
-from app.core.rate_limit import rate_limit
+from app.core.rate_limit import enforce_email_rate_limit, rate_limit
 from app.core.security import hash_token, verify_token_hash
 from app.db.seed import seed_role_catalog
 from app.db.session import get_db
@@ -201,6 +201,12 @@ def login(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AuthActionResponse:
     """Authenticate credentials via the configured provider and issue HTTP-only cookies."""
+    enforce_email_rate_limit(
+        "auth:login",
+        email=payload.email,
+        limit=settings.auth_rate_limit_requests,
+        window_seconds=settings.auth_rate_limit_window_seconds,
+    )
     client_ip = request.client.host if request.client else None
     provider = get_auth_provider(settings=settings, session=db)
     try:
@@ -288,6 +294,13 @@ def register(
             code="REGISTRATION_DISABLED",
             message="Self-registration is disabled. Request an invitation from an admin.",
         )
+
+    enforce_email_rate_limit(
+        "auth:register",
+        email=payload.email,
+        limit=settings.auth_email_register_limit,
+        window_seconds=settings.auth_email_register_window_seconds,
+    )
 
     provider = get_auth_provider(settings=settings, session=db)
     reg_result = provider.register(
@@ -381,6 +394,12 @@ def resend_confirmation(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ResendConfirmationResponse:
     """Resend a signup confirmation email via the configured provider without enumerating users."""
+    enforce_email_rate_limit(
+        "auth:resend_confirmation",
+        email=payload.email,
+        limit=settings.auth_email_resend_limit,
+        window_seconds=settings.auth_email_resend_window_seconds,
+    )
     client_ip = request.client.host if request.client else None
     provider = get_auth_provider(settings=settings, session=db)
     try:

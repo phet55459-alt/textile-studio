@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     auth_rate_limit_requests: int = 10
     auth_rate_limit_window_seconds: int = 60
+    auth_email_register_limit: int = Field(default=3, ge=1, le=50)
+    auth_email_register_window_seconds: int = Field(default=300, ge=30, le=3600)
+    auth_email_resend_limit: int = Field(default=2, ge=1, le=20)
+    auth_email_resend_window_seconds: int = Field(default=120, ge=30, le=3600)
     upload_rate_limit_requests: int = 30
     upload_rate_limit_window_seconds: int = 60
     processing_rate_limit_requests: int = 40
