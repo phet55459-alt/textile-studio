@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     supabase_service_role_key: SecretStr | None = None
     supabase_jwt_secret: SecretStr | None = None
     supabase_jwt_audience: str = "authenticated"
+    auth_email_redirect_url: str | None = None
 
     # Private object/local storage configuration (ADR-007)
     storage_backend: Literal["local", "s3"] = "local"
@@ -181,6 +182,14 @@ class Settings(BaseSettings):
         if value is None:
             return None
         cleaned = value.strip().rstrip("/")
+        return cleaned or None
+
+    @field_validator("auth_email_redirect_url")
+    @classmethod
+    def normalize_auth_email_redirect_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
         return cleaned or None
 
 

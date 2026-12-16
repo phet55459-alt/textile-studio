@@ -74,6 +74,19 @@ class RegisterResponse(OrmReadSchema):
     me: CurrentUserResponse | None = None
 
 
+class ResendConfirmationRequest(StrictInputSchema):
+    """Request payload for resending a signup confirmation email."""
+
+    email: NormalizedEmail
+
+
+class ResendConfirmationResponse(OrmReadSchema):
+    """Non-enumerating response returned after requesting a confirmation email resend."""
+
+    sent: bool
+    message: str
+
+
 class AuthPublicConfigResponse(OrmReadSchema):
     """Non-secret authentication capabilities exposed to the web login/register UI."""
 

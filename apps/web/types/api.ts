@@ -88,6 +88,11 @@ export interface RegisterResponse {
   me: CurrentUserResponse | null;
 }
 
+export interface ResendConfirmationResponse {
+  sent: boolean;
+  message: string;
+}
+
 export interface AuthPublicConfig {
   auth_provider: string;
   allow_self_registration: boolean;

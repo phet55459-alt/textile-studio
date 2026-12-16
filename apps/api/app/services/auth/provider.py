@@ -53,6 +53,9 @@ class AuthProviderProtocol(Protocol):
     def register(self, *, email: str, password: str, full_name: str) -> RegistrationResult:
         """Create a new user identity or raise ConflictError / BadRequestError."""
 
+    def resend_confirmation(self, *, email: str) -> None:
+        """Request a new signup confirmation email without leaking account existence."""
+
     def verify_access_token(self, token: str) -> AuthenticatedIdentity:
         """Verify an external JWT bearer token if supported."""
 
@@ -67,12 +70,14 @@ class SupabaseAuthProvider:
         anon_key: str,
         jwt_secret: str | None = None,
         jwt_audience: str = "authenticated",
+        email_redirect_url: str | None = None,
         http_client: httpx.Client | None = None,
     ) -> None:
         self._supabase_url = supabase_url.rstrip("/")
         self._anon_key = anon_key
         self._jwt_secret = jwt_secret
         self._jwt_audience = jwt_audience
+        self._email_redirect_url = email_redirect_url
         self._http_client = http_client
         self._jwks_client = PyJWKClient(f"{self._supabase_url}/auth/v1/.well-known/jwks.json")
 
@@ -83,15 +88,25 @@ class SupabaseAuthProvider:
             "Accept": "application/json",
         }
 
-    def _post_auth(self, path: str, payload: dict[str, Any]) -> httpx.Response:
+    def _post_auth(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
         url = f"{self._supabase_url}{path}"
         try:
             if self._http_client is not None:
                 return self._http_client.post(
-                    url, json=payload, headers=self._headers(), timeout=10.0
+                    url,
+                    json=payload,
+                    params=params,
+                    headers=self._headers(),
+                    timeout=10.0,
                 )
             with httpx.Client(timeout=10.0) as client:
-                return client.post(url, json=payload, headers=self._headers())
+                return client.post(url, json=payload, params=params, headers=self._headers())
         except httpx.HTTPError as exc:
             logger.warning("Supabase Auth HTTP failure: %s", type(exc).__name__)
             raise ServiceUnavailableError(
@@ -168,6 +183,11 @@ class SupabaseAuthProvider:
         )
 
     def register(self, *, email: str, password: str, full_name: str) -> RegistrationResult:
+        params = (
+            {"redirect_to": self._email_redirect_url}
+            if self._email_redirect_url
+            else None
+        )
         response = self._post_auth(
             "/auth/v1/signup",
             {
@@ -175,6 +195,7 @@ class SupabaseAuthProvider:
                 "password": password,
                 "data": {"full_name": full_name},
             },
+            params=params,
         )
         if response.status_code >= 500:
             error_code, _ = self._extract_error_info(response)
@@ -253,6 +274,58 @@ class SupabaseAuthProvider:
             ),
             requires_email_confirmation=not has_session,
         )
+
+    def resend_confirmation(self, *, email: str) -> None:
+        normalized_email = email.strip().lower()
+        params = (
+            {"redirect_to": self._email_redirect_url}
+            if self._email_redirect_url
+            else None
+        )
+        response = self._post_auth(
+            "/auth/v1/resend",
+            {
+                "type": "signup",
+                "email": normalized_email,
+            },
+            params=params,
+        )
+        if response.status_code >= 500:
+            error_code, _ = self._extract_error_info(response)
+            logger.warning(
+                "Supabase resend server error: status=%s error_code=%s",
+                response.status_code,
+                error_code,
+            )
+            raise ServiceUnavailableError(
+                code="AUTH_PROVIDER_UNAVAILABLE",
+                message="Authentication service is temporarily unavailable.",
+            )
+        if response.status_code == 429:
+            raise ServiceUnavailableError(
+                code="AUTH_PROVIDER_RATE_LIMITED",
+                message=(
+                    "Too many confirmation email requests. "
+                    "Please wait a few minutes and try again."
+                ),
+            )
+        if response.status_code >= 400:
+            error_code, _ = self._extract_error_info(response)
+            logger.warning(
+                "Supabase resend non-success: status=%s error_code=%s",
+                response.status_code,
+                error_code,
+            )
+            if error_code in {"over_email_send_rate_limit", "over_request_rate_limit"}:
+                raise ServiceUnavailableError(
+                    code="AUTH_PROVIDER_RATE_LIMITED",
+                    message=(
+                        "Too many confirmation email requests. "
+                        "Please wait a few minutes and try again."
+                    ),
+                )
+            # Do not enumerate whether an account exists or is already confirmed.
+            return
 
     def verify_access_token(self, token: str) -> AuthenticatedIdentity:
         try:
@@ -357,6 +430,10 @@ class LocalAuthProvider:
             requires_email_confirmation=False,
         )
 
+    def resend_confirmation(self, *, email: str) -> None:
+        _ = email
+        return None
+
     def verify_access_token(self, token: str) -> AuthenticatedIdentity:
         raise UnauthorizedError(
             code="INVALID_TOKEN",
@@ -386,6 +463,7 @@ def get_auth_provider(
             if settings.supabase_jwt_secret is not None
             else None,
             jwt_audience=settings.supabase_jwt_audience,
+            email_redirect_url=settings.auth_email_redirect_url,
             http_client=http_client,
         )
     return LocalAuthProvider(session)

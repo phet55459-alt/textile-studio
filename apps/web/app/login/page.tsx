@@ -10,7 +10,14 @@ import { Button } from "@/components/ui/button";
 import { CardContent, CardFooter, CardHeader } from "@/components/ui/card";
 import { Input, PasswordInput } from "@/components/ui/input";
 import { useAuth } from "@/features/auth/auth-context";
-import { ApiClientError, getAuthConfig, login } from "@/services/api-client";
+import {
+  ApiClientError,
+  getAuthConfig,
+  login,
+  resendConfirmationEmail,
+} from "@/services/api-client";
+
+const RESEND_COOLDOWN_SECONDS = 60;
 
 function sanitizeNextPath(rawNext: string | null): string {
   if (!rawNext || !rawNext.startsWith("/") || rawNext.startsWith("//")) {
@@ -28,6 +35,17 @@ function LoginFormContent() {
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [unconfirmedEmail, setUnconfirmedEmail] = useState<string | null>(null);
+  const [linkNotice, setLinkNotice] = useState<{
+    kind: "success" | "expired";
+    message: string;
+  } | null>(null);
+  const [resending, setResending] = useState(false);
+  const [resendFeedback, setResendFeedback] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [allowSelfReg, setAllowSelfReg] = useState(true);
 
   const reason = searchParams.get("reason");
@@ -42,6 +60,48 @@ function LoginFormContent() {
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const rawHash = window.location.hash.startsWith("#")
+      ? window.location.hash.slice(1)
+      : window.location.hash;
+    if (!rawHash) {
+      return;
+    }
+    const params = new URLSearchParams(rawHash);
+    const errorCode = params.get("error_code");
+    const errType = params.get("error");
+    const flowType = params.get("type");
+    const hasAccessToken = params.has("access_token");
+
+    if (errorCode === "otp_expired" || errType === "access_denied") {
+      setLinkNotice({
+        kind: "expired",
+        message:
+          "That email confirmation link has expired or was already used. Enter your email below to request a new link.",
+      });
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    } else if (flowType === "signup" || hasAccessToken) {
+      setLinkNotice({
+        kind: "success",
+        message: "Your email address is confirmed. Sign in below to access your workspace.",
+      });
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
+
+  useEffect(() => {
     if (status === "authenticated") {
       router.replace(nextPath);
     }
@@ -54,6 +114,8 @@ function LoginFormContent() {
     }
     setSubmitting(true);
     setErrorMsg(null);
+    setUnconfirmedEmail(null);
+    setResendFeedback(null);
     clearExpiredNotice();
 
     try {
@@ -65,13 +127,49 @@ function LoginFormContent() {
         router.replace(nextPath);
       }
     } catch (error) {
-      setErrorMsg(
-        error instanceof ApiClientError
-          ? error.message
-          : "Sign-in failed. Check your credentials and try again."
-      );
+      if (error instanceof ApiClientError && error.code === "EMAIL_NOT_CONFIRMED") {
+        setUnconfirmedEmail(email.trim());
+        setErrorMsg(null);
+      } else {
+        setErrorMsg(
+          error instanceof ApiClientError
+            ? error.message
+            : "Sign-in failed. Check your credentials and try again."
+        );
+      }
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleResendConfirmation() {
+    const targetEmail = (unconfirmedEmail ?? email).trim();
+    if (!targetEmail) {
+      setResendFeedback({
+        kind: "error",
+        message: "Enter your work email address above before resending.",
+      });
+      return;
+    }
+    if (resending || resendCooldown > 0) {
+      return;
+    }
+    setResending(true);
+    setResendFeedback(null);
+    try {
+      const res = await resendConfirmationEmail({ email: targetEmail });
+      setResendFeedback({ kind: "success", message: res.message });
+      setResendCooldown(RESEND_COOLDOWN_SECONDS);
+    } catch (error) {
+      setResendFeedback({
+        kind: "error",
+        message:
+          error instanceof ApiClientError
+            ? error.message
+            : "Could not resend confirmation email. Try again shortly.",
+      });
+    } finally {
+      setResending(false);
     }
   }
 
@@ -106,6 +204,74 @@ function LoginFormContent() {
               className="rounded-md border border-status-warningBorder bg-status-warningBg p-3 text-sm text-status-warningText"
             >
               Your session has expired. Sign in again.
+            </div>
+          )}
+
+          {linkNotice && (
+            <div
+              role="status"
+              className={
+                linkNotice.kind === "success"
+                  ? "rounded-md border border-status-successBorder bg-status-successBg p-3 text-sm text-status-successText"
+                  : "space-y-2 rounded-md border border-status-warningBorder bg-status-warningBg p-3 text-sm text-status-warningText"
+              }
+            >
+              <p>{linkNotice.message}</p>
+              {linkNotice.kind === "expired" && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  loading={resending}
+                  loadingText="Sending..."
+                  disabled={resendCooldown > 0}
+                  onClick={() => void handleResendConfirmation()}
+                >
+                  {resendCooldown > 0
+                    ? `Resend in ${resendCooldown}s`
+                    : "Resend confirmation email"}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {unconfirmedEmail && (
+            <div
+              role="alert"
+              className="space-y-2 rounded-md border border-status-warningBorder bg-status-warningBg p-3 text-sm text-status-warningText"
+            >
+              <p className="font-medium">Confirm your email address before signing in</p>
+              <p>
+                We require email verification for{" "}
+                <span className="font-medium">{unconfirmedEmail}</span>. Check your Inbox and
+                Spam/Junk folder for the confirmation link.
+              </p>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                loading={resending}
+                loadingText="Sending..."
+                disabled={resendCooldown > 0}
+                onClick={() => void handleResendConfirmation()}
+              >
+                {resendCooldown > 0
+                  ? `Resend available in ${resendCooldown}s`
+                  : "Resend confirmation email"}
+              </Button>
+            </div>
+          )}
+
+          {resendFeedback && (
+            <div
+              role={resendFeedback.kind === "error" ? "alert" : "status"}
+              className={
+                resendFeedback.kind === "success"
+                  ? "rounded-md border border-status-successBorder bg-status-successBg p-3 text-sm text-status-successText"
+                  : "rounded-md border border-status-errorBorder bg-status-errorBg p-3 text-sm text-status-errorText"
+              }
+            >
+              {resendFeedback.message}
             </div>
           )}
 

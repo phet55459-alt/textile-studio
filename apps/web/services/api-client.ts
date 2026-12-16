@@ -45,6 +45,7 @@ import type {
   ProjectStatus,
   ProjectSummary,
   RegisterResponse,
+  ResendConfirmationResponse,
   RevisionDetailResponse,
   RevisionRestorePayload,
   RevisionRestoreResponse,
@@ -374,6 +375,16 @@ export async function register(payload: {
     recordSessionExpiresAt(new Date(Date.now() + 25 * 60_000).toISOString());
   }
   return res;
+}
+
+export async function resendConfirmationEmail(payload: {
+  email: string;
+}): Promise<ResendConfirmationResponse> {
+  return requestJson<ResendConfirmationResponse>(
+    "/api/v1/auth/resend-confirmation",
+    { method: "POST", body: JSON.stringify(payload) },
+    false
+  );
 }
 
 export async function logout(): Promise<{ status: string }> {

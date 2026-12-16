@@ -373,3 +373,209 @@ def test_supabase_auth_provider_maps_signup_and_login_errors() -> None:
     with pytest.raises(UnauthorizedError) as unconf_exc:
         unconfirmed_provider.authenticate(email="user@example.com", password="StrongPassword123!")
     assert unconf_exc.value.code == "EMAIL_NOT_CONFIRMED"
+
+
+def test_email_confirmation_redirect_resend_audit_reason_and_no_duplicate_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models import AuditEvent, Organization, OrganizationMembership
+    from app.services.auth.provider import (
+        AuthenticatedIdentity,
+        RegistrationResult,
+    )
+
+    captured_requests: list[tuple[str, str, dict[str, object]]] = []
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        captured_requests.append(
+            (
+                request.url.path,
+                str(request.url.params.get("redirect_to") or ""),
+                _json.loads(request.content.decode("utf-8")) if request.content else {},
+            )
+        )
+        if request.url.path == "/auth/v1/signup":
+            return httpx.Response(
+                200,
+                json={"id": "supa-u-1", "email": "new@studio.test", "email_confirmed_at": None},
+            )
+        if request.url.path == "/auth/v1/resend":
+            body = _json.loads(request.content.decode("utf-8"))
+            if body.get("email") == "ratelimit@studio.test":
+                return httpx.Response(
+                    429,
+                    json={
+                        "error_code": "over_email_send_rate_limit",
+                        "msg": "Email rate limit exceeded",
+                    },
+                )
+            if body.get("email") == "unknown@studio.test":
+                return httpx.Response(400, json={"error_code": "validation_failed"})
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    provider = SupabaseAuthProvider(
+        supabase_url="https://demo.supabase.co",
+        anon_key="anon-key",
+        email_redirect_url="https://textile-studio.ai.studio/login",
+        http_client=httpx.Client(transport=httpx.MockTransport(_mock_handler)),
+    )
+
+    # 1. Signup and resend include redirect_to query parameter
+    reg_res = provider.register(
+        email="new@studio.test", password="StrongPassword123!", full_name="New User"
+    )
+    assert reg_res.requires_email_confirmation is True
+    provider.resend_confirmation(email="new@studio.test")
+    # Non-existent / already-confirmed errors are swallowed for non-enumeration
+    provider.resend_confirmation(email="unknown@studio.test")
+    assert captured_requests[0][0] == "/auth/v1/signup"
+    assert captured_requests[0][1] == "https://textile-studio.ai.studio/login"
+    assert captured_requests[1][0] == "/auth/v1/resend"
+    assert captured_requests[1][1] == "https://textile-studio.ai.studio/login"
+    assert captured_requests[1][2] == {"type": "signup", "email": "new@studio.test"}
+
+    # 2. FastAPI end-to-end: duplicate signup guard, EMAIL_NOT_CONFIRMED audit reason, resend API
+    from app.core.errors import UnauthorizedError
+
+    class _FakeUnconfirmedProvider:
+        def register(self, *, email: str, password: str, full_name: str) -> RegistrationResult:
+            _ = password
+            return RegistrationResult(
+                identity=AuthenticatedIdentity(
+                    provider=AuthProvider.SUPABASE,
+                    email=email.strip().lower(),
+                    full_name=full_name.strip(),
+                    external_subject="supa-unconf-1",
+                    email_verified=False,
+                ),
+                requires_email_confirmation=True,
+            )
+
+        def authenticate(self, *, email: str, password: str) -> AuthenticatedIdentity:
+            _ = (email, password)
+            raise UnauthorizedError(
+                code="EMAIL_NOT_CONFIRMED",
+                message="Confirm your email address before signing in.",
+            )
+
+        def resend_confirmation(self, *, email: str) -> None:
+            provider.resend_confirmation(email=email)
+
+        def verify_access_token(self, token: str) -> AuthenticatedIdentity:
+            _ = token
+            raise UnauthorizedError(code="INVALID_TOKEN", message="Invalid")
+
+    get_rate_limiter().reset()
+    db_file = tmp_path / "confirm_flow.db"
+    engine = build_engine(f"sqlite:///{db_file.as_posix()}")
+    Base.metadata.create_all(engine)
+    sf = build_session_factory(engine)
+    with sf() as s:
+        seed_role_catalog(s)
+        s.commit()
+
+    settings = Settings(
+        app_env="test",
+        auth_provider="supabase",
+        allow_self_registration=True,
+        auth_email_redirect_url="https://textile-studio.ai.studio/login",
+        auth_rate_limit_requests=10,
+        auth_rate_limit_window_seconds=60,
+        cookie_secure=False,
+    )
+    monkeypatch.setattr(
+        "app.api.routes.auth.get_auth_provider",
+        lambda **kwargs: _FakeUnconfirmedProvider(),
+    )
+    app = create_app(settings)
+
+    def _override_db() -> Generator[Session, None, None]:
+        with sf() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    try:
+        with TestClient(app) as client:
+            # First signup creates 1 workspace
+            r1 = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "repeat@studio.test",
+                    "full_name": "Repeat User",
+                    "password": "StrongPassword123!",
+                    "organization_name": "Alpha Mills",
+                },
+            )
+            assert r1.status_code == 201
+            assert r1.json()["requires_email_confirmation"] is True
+
+            # Second signup before confirming MUST NOT create a duplicate workspace
+            r2 = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "repeat@studio.test",
+                    "full_name": "Repeat User",
+                    "password": "StrongPassword123!",
+                    "organization_name": "Alpha Mills",
+                },
+            )
+            assert r2.status_code == 201
+            assert r2.json()["requires_email_confirmation"] is True
+
+            with sf() as s:
+                orgs = s.scalars(select(Organization)).all()
+                mems = s.scalars(select(OrganizationMembership)).all()
+                assert len(orgs) == 1
+                assert len(mems) == 1
+
+            # Login failure records reason='email_not_confirmed'
+            login_res = client.post(
+                "/api/v1/auth/login",
+                json={"email": "repeat@studio.test", "password": "StrongPassword123!"},
+            )
+            assert login_res.status_code == 401
+            assert login_res.json()["error"]["code"] == "EMAIL_NOT_CONFIRMED"
+
+            with sf() as s:
+                ev = s.scalar(
+                    select(AuditEvent)
+                    .where(AuditEvent.action == "security_event")
+                    .order_by(AuditEvent.created_at.desc())
+                )
+                assert ev is not None
+                assert ev.metadata_json.get("event") == "login_failed"
+                assert ev.metadata_json.get("reason") == "email_not_confirmed"
+
+            # Resend succeeds (generic non-enumerating 200)
+            resend_ok = client.post(
+                "/api/v1/auth/resend-confirmation",
+                json={"email": "repeat@studio.test"},
+            )
+            assert resend_ok.status_code == 200
+            assert resend_ok.json()["sent"] is True
+            assert "spam" in resend_ok.json()["message"].lower()
+
+            # Resend on unknown email still returns 200 non-enumerating response
+            resend_unknown = client.post(
+                "/api/v1/auth/resend-confirmation",
+                json={"email": "unknown@studio.test"},
+            )
+            assert resend_unknown.status_code == 200
+            assert resend_unknown.json()["sent"] is True
+
+            # Supabase 429 rate limit surfaces as 503 AUTH_PROVIDER_RATE_LIMITED
+            resend_rl = client.post(
+                "/api/v1/auth/resend-confirmation",
+                json={"email": "ratelimit@studio.test"},
+            )
+            assert resend_rl.status_code == 503
+            assert resend_rl.json()["error"]["code"] == "AUTH_PROVIDER_RATE_LIMITED"
+    finally:
+        engine.dispose()
+        get_rate_limiter().reset()

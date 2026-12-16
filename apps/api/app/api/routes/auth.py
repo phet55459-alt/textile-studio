@@ -31,6 +31,8 @@ from app.schemas.auth import (
     LoginRequest,
     RegisterRequest,
     RegisterResponse,
+    ResendConfirmationRequest,
+    ResendConfirmationResponse,
 )
 from app.schemas.identity import UserRead
 from app.services.audit import record_audit_event
@@ -150,6 +152,7 @@ def _record_auth_security_event(
     auth_provider: str | None = None,
     client_ip: str | None = None,
     session_id: uuid.UUID | None = None,
+    reason: str | None = None,
 ) -> None:
     """Record secret-free auth lifecycle security events inside relevant active orgs."""
     target_user = user
@@ -165,6 +168,13 @@ def _record_auth_security_event(
             org_id = memberships[0].organization_id
     if org_id is None:
         return
+    meta: dict[str, str | None] = {
+        "event": event_name,
+        "auth_provider": auth_provider,
+        "client_ip": client_ip,
+    }
+    if reason is not None:
+        meta["reason"] = reason
     record_audit_event(
         db,
         organization_id=org_id,
@@ -174,11 +184,7 @@ def _record_auth_security_event(
         outcome=outcome,
         entity_type="auth_session",
         entity_id=session_id,
-        metadata={
-            "event": event_name,
-            "auth_provider": auth_provider,
-            "client_ip": client_ip,
-        },
+        metadata=meta,
     )
 
 
@@ -200,7 +206,14 @@ def login(
     try:
         identity = provider.authenticate(email=payload.email, password=payload.password)
         user = sync_authenticated_user(db, identity)
-    except AppError:
+    except AppError as exc:
+        failure_reason = (
+            "email_not_confirmed"
+            if exc.code == "EMAIL_NOT_CONFIRMED"
+            else "invalid_credentials"
+            if exc.code == "INVALID_CREDENTIALS"
+            else exc.code.lower()
+        )
         _record_auth_security_event(
             db,
             email=payload.email,
@@ -208,6 +221,7 @@ def login(
             outcome=AuditOutcome.FAILURE,
             auth_provider=settings.auth_provider,
             client_ip=client_ip,
+            reason=failure_reason,
         )
         db.commit()
         raise
@@ -283,8 +297,11 @@ def register(
     )
     user = sync_authenticated_user(db, reg_result.identity)
 
-    created_org_id: uuid.UUID | None = None
-    if payload.organization_name:
+    existing_memberships = resolve_active_memberships(db, user.id)
+    created_org_id: uuid.UUID | None = (
+        existing_memberships[0].organization_id if existing_memberships else None
+    )
+    if payload.organization_name and not existing_memberships:
         roles = seed_role_catalog(db)
         org = Organization(
             name=payload.organization_name,
@@ -349,6 +366,53 @@ def register(
         requires_email_confirmation=False,
         message="Account created.",
         me=me,
+    )
+
+
+@router.post(
+    "/auth/resend-confirmation",
+    response_model=ResendConfirmationResponse,
+    dependencies=[Depends(rate_limit("auth:resend_confirmation"))],
+)
+def resend_confirmation(
+    payload: ResendConfirmationRequest,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ResendConfirmationResponse:
+    """Resend a signup confirmation email via the configured provider without enumerating users."""
+    client_ip = request.client.host if request.client else None
+    provider = get_auth_provider(settings=settings, session=db)
+    try:
+        provider.resend_confirmation(email=payload.email)
+    except AppError as exc:
+        _record_auth_security_event(
+            db,
+            email=payload.email,
+            event_name="confirmation_email_resend_failed",
+            outcome=AuditOutcome.FAILURE,
+            auth_provider=settings.auth_provider,
+            client_ip=client_ip,
+            reason=exc.code.lower(),
+        )
+        db.commit()
+        raise
+
+    _record_auth_security_event(
+        db,
+        email=payload.email,
+        event_name="confirmation_email_resent",
+        outcome=AuditOutcome.SUCCESS,
+        auth_provider=settings.auth_provider,
+        client_ip=client_ip,
+    )
+    db.commit()
+    return ResendConfirmationResponse(
+        sent=True,
+        message=(
+            "If an unconfirmed account matches that email, a new confirmation link has been sent. "
+            "Check your inbox and spam folder."
+        ),
     )
 
 

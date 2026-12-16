@@ -10,7 +10,14 @@ import { Button, ButtonLink } from "@/components/ui/button";
 import { CardContent, CardFooter, CardHeader } from "@/components/ui/card";
 import { Input, PasswordInput } from "@/components/ui/input";
 import { useAuth } from "@/features/auth/auth-context";
-import { ApiClientError, getAuthConfig, register } from "@/services/api-client";
+import {
+  ApiClientError,
+  getAuthConfig,
+  register,
+  resendConfirmationEmail,
+} from "@/services/api-client";
+
+const RESEND_COOLDOWN_SECONDS = 60;
 
 export default function RegisterPage() {
   const router = useRouter();
@@ -23,6 +30,13 @@ export default function RegisterPage() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmationMsg, setConfirmationMsg] = useState<string | null>(null);
+  const [confirmedTargetEmail, setConfirmedTargetEmail] = useState<string | null>(null);
+  const [resending, setResending] = useState(false);
+  const [resendFeedback, setResendFeedback] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [selfRegEnabled, setSelfRegEnabled] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -30,6 +44,16 @@ export default function RegisterPage() {
       .then((cfg) => setSelfRegEnabled(cfg.allow_self_registration))
       .catch(() => setSelfRegEnabled(true));
   }, []);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -39,16 +63,20 @@ export default function RegisterPage() {
     setSubmitting(true);
     setErrorMsg(null);
     setConfirmationMsg(null);
+    setResendFeedback(null);
 
     try {
+      const normalizedEmail = email.trim();
       const res = await register({
-        email,
+        email: normalizedEmail,
         full_name: fullName,
         password,
         ...(organizationName.trim() ? { organization_name: organizationName.trim() } : {}),
       });
       if (res.requires_email_confirmation || !res.me) {
+        setConfirmedTargetEmail(normalizedEmail);
         setConfirmationMsg(res.message);
+        setResendCooldown(RESEND_COOLDOWN_SECONDS);
         return;
       }
       setAuthenticatedUser(res.me);
@@ -59,6 +87,30 @@ export default function RegisterPage() {
       );
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleResendConfirmation() {
+    const targetEmail = (confirmedTargetEmail ?? email).trim();
+    if (!targetEmail || resending || resendCooldown > 0) {
+      return;
+    }
+    setResending(true);
+    setResendFeedback(null);
+    try {
+      const res = await resendConfirmationEmail({ email: targetEmail });
+      setResendFeedback({ kind: "success", message: res.message });
+      setResendCooldown(RESEND_COOLDOWN_SECONDS);
+    } catch (error) {
+      setResendFeedback({
+        kind: "error",
+        message:
+          error instanceof ApiClientError
+            ? error.message
+            : "Could not resend confirmation email. Try again shortly.",
+      });
+    } finally {
+      setResending(false);
     }
   }
 
@@ -104,10 +156,47 @@ export default function RegisterPage() {
         {confirmationMsg && (
           <div
             role="status"
-            className="rounded-md border border-status-successBorder bg-status-successBg p-3 text-sm text-status-successText"
+            className="space-y-2 rounded-md border border-status-successBorder bg-status-successBg p-3 text-sm text-status-successText"
           >
             <p className="font-medium">Check your email</p>
-            <p className="mt-1">{confirmationMsg}</p>
+            <p>{confirmationMsg}</p>
+            {confirmedTargetEmail && (
+              <p>
+                Sent to <span className="font-medium">{confirmedTargetEmail}</span>. Check your
+                Inbox and Spam/Junk folder if it does not arrive within a minute.
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                loading={resending}
+                loadingText="Sending..."
+                disabled={resendCooldown > 0}
+                onClick={() => void handleResendConfirmation()}
+              >
+                {resendCooldown > 0
+                  ? `Resend in ${resendCooldown}s`
+                  : "Resend confirmation email"}
+              </Button>
+              <Link href="/login" className="text-xs font-medium text-accent-text hover:underline">
+                Go to sign in
+              </Link>
+            </div>
+          </div>
+        )}
+
+        {resendFeedback && (
+          <div
+            role={resendFeedback.kind === "error" ? "alert" : "status"}
+            className={
+              resendFeedback.kind === "success"
+                ? "rounded-md border border-status-successBorder bg-status-successBg p-3 text-sm text-status-successText"
+                : "rounded-md border border-status-errorBorder bg-status-errorBg p-3 text-sm text-status-errorText"
+            }
+          >
+            {resendFeedback.message}
           </div>
         )}
 

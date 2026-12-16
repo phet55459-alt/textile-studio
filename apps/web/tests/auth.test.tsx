@@ -5,6 +5,7 @@ import { AppShell } from "@/components/app-shell";
 import { ProtectedGate } from "@/components/protected-gate";
 import { AuthProvider } from "@/features/auth/auth-context";
 import LoginPage from "@/app/login/page";
+import RegisterPage from "@/app/register/page";
 import {
   clearRecordedSessionExpiry,
   recordSessionExpiresAt,
@@ -348,5 +349,131 @@ describe("Phase 3 auth, protected routes, CSRF, and permission-aware UI tests", 
     expect(fetchSpy.mock.calls.some((call) => String(call[0]).endsWith("/api/v1/auth/refresh"))).toBe(
       true
     );
+  });
+
+  it("shows Resend confirmation email button on /login when EMAIL_NOT_CONFIRMED is returned", async () => {
+    mockPathname = "/login";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/config")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ auth_provider: "supabase", allow_self_registration: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/api/v1/auth/login")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "EMAIL_NOT_CONFIRMED",
+                message: "Confirm your email address before signing in.",
+              },
+            }),
+            { status: 401, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/api/v1/auth/resend-confirmation")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sent: true,
+              message:
+                "If an unconfirmed account matches that email, a new confirmation link has been sent. Check your inbox and spam folder.",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(new Response(null, { status: 401 }));
+    });
+
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>
+    );
+
+    fireEvent.change(await screen.findByLabelText(/Work email/i), {
+      target: { value: "trianox0@gmail.com" },
+    });
+    fireEvent.change(screen.getByLabelText(/^Password/i), {
+      target: { value: "StrongPassword123!" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+
+    expect(
+      await screen.findByText(/Confirm your email address before signing in/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Spam\/Junk/i)).toBeInTheDocument();
+
+    const resendBtn = screen.getByRole("button", { name: /Resend confirmation email/i });
+    fireEvent.click(resendBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/a new confirmation link has been sent/i)
+      ).toBeInTheDocument();
+    });
+    expect(
+      fetchSpy.mock.calls.some((call) =>
+        String(call[0]).endsWith("/api/v1/auth/resend-confirmation")
+      )
+    ).toBe(true);
+  });
+
+  it("shows resend option and Spam/Junk hint on /register after unconfirmed signup", async () => {
+    mockPathname = "/register";
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/config")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ auth_provider: "supabase", allow_self_registration: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/api/v1/auth/register")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              authenticated: false,
+              requires_email_confirmation: true,
+              message: "Account created. Confirm your email address before signing in.",
+              me: null,
+            }),
+            { status: 201, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      return Promise.resolve(new Response(null, { status: 401 }));
+    });
+
+    render(
+      <AuthProvider>
+        <RegisterPage />
+      </AuthProvider>
+    );
+
+    fireEvent.change(await screen.findByLabelText(/Full name/i), {
+      target: { value: "Nehal Jadav" },
+    });
+    fireEvent.change(screen.getByLabelText(/Work email/i), {
+      target: { value: "nehaljadav04@gmail.com" },
+    });
+    fireEvent.change(screen.getByLabelText(/^Password/i), {
+      target: { value: "StrongPassword123!" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Create account/i }));
+
+    expect(await screen.findByText(/Check your email/i)).toBeInTheDocument();
+    expect(screen.getByText(/nehaljadav04@gmail.com/i)).toBeInTheDocument();
+    expect(screen.getByText(/Spam\/Junk/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Resend in 60s/i })).toBeDisabled();
+    expect(screen.getByRole("link", { name: /Go to sign in/i })).toHaveAttribute("href", "/login");
   });
 });
