@@ -292,7 +292,12 @@ async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = t
   }
 
   let attemptedRefresh = false;
-  if (response.status === 401 && allowRefresh && !normalizedPath.startsWith("/api/v1/auth/")) {
+  if (
+    response.status === 401 &&
+    allowRefresh &&
+    !normalizedPath.startsWith("/api/v1/auth/") &&
+    hasCsrfCookie()
+  ) {
     const refreshed = await tryRefreshSession();
     if (refreshed) {
       return requestJson<T>(path, init, false);

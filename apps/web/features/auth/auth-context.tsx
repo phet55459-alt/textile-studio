@@ -1,11 +1,13 @@
 "use client";
 
+import { usePathname } from "next/navigation";
 import {
   createContext,
   useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -44,8 +46,12 @@ export interface AuthContextValue {
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+const PUBLIC_AUTH_ROUTES = new Set(["/login", "/register", "/accept-invitation"]);
 
 export function AuthProvider({ children }: Readonly<{ children: ReactNode }>) {
+  const pathname = usePathname();
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [me, setMe] = useState<CurrentUserResponse | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -67,6 +73,12 @@ export function AuthProvider({ children }: Readonly<{ children: ReactNode }>) {
     setStatus("loading");
     setErrorMessage(null);
     const recordedExpiry = getRecordedSessionExpiryMs();
+    const onPublicAuthRoute =
+      pathnameRef.current !== null && PUBLIC_AUTH_ROUTES.has(pathnameRef.current);
+    if (onPublicAuthRoute && !hasCsrfCookie() && recordedExpiry === null) {
+      clearAuthState(false);
+      return;
+    }
     if (hasCsrfCookie() && recordedExpiry !== null && recordedExpiry <= Date.now() + 60_000) {
       const refreshed = await refreshAuthSession();
       if (refreshed?.me) {

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { ErrorState } from "@/components/feedback/states";
 import { DotGrid, ShinyText, SpotlightCard } from "@/components/react-bits";
@@ -28,7 +28,10 @@ export default function RegisterPage() {
   const [password, setPassword] = useState("");
   const [organizationName, setOrganizationName] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const [submitCooldown, setSubmitCooldown] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [rateLimitNotice, setRateLimitNotice] = useState<string | null>(null);
   const [confirmationMsg, setConfirmationMsg] = useState<string | null>(null);
   const [confirmedTargetEmail, setConfirmedTargetEmail] = useState<string | null>(null);
   const [resending, setResending] = useState(false);
@@ -55,13 +58,25 @@ export default function RegisterPage() {
     return () => window.clearInterval(timer);
   }, [resendCooldown]);
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (submitting) {
+  useEffect(() => {
+    if (submitCooldown <= 0) {
       return;
     }
+    const timer = window.setInterval(() => {
+      setSubmitCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [submitCooldown]);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting || submittingRef.current || submitCooldown > 0) {
+      return;
+    }
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorMsg(null);
+    setRateLimitNotice(null);
     setConfirmationMsg(null);
     setResendFeedback(null);
 
@@ -82,10 +97,25 @@ export default function RegisterPage() {
       setAuthenticatedUser(res.me);
       router.replace(res.me.active_organization ? "/dashboard" : "/workspaces/select");
     } catch (error) {
-      setErrorMsg(
-        error instanceof ApiClientError ? error.message : "Could not complete registration."
-      );
+      if (
+        error instanceof ApiClientError &&
+        (error.statusCode === 429 ||
+          error.code === "AUTH_PROVIDER_RATE_LIMITED" ||
+          error.code === "RATE_LIMIT_EXCEEDED")
+      ) {
+        const waitSeconds = Math.max(
+          error.retryAfterSeconds ?? RESEND_COOLDOWN_SECONDS,
+          RESEND_COOLDOWN_SECONDS
+        );
+        setSubmitCooldown(waitSeconds);
+        setRateLimitNotice(error.message);
+      } else {
+        setErrorMsg(
+          error instanceof ApiClientError ? error.message : "Could not complete registration."
+        );
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -211,6 +241,23 @@ export default function RegisterPage() {
           </div>
         )}
 
+        {rateLimitNotice && (
+          <div
+            role="status"
+            className="space-y-1 rounded-md border border-status-warningBorder bg-status-warningBg p-3 text-sm text-status-warningText"
+          >
+            <p className="font-medium">Email sending limit reached</p>
+            <p>{rateLimitNotice}</p>
+            <p className="text-xs">
+              Already created an account?{" "}
+              <Link href="/login" className="font-medium underline">
+                Go to sign in
+              </Link>
+              .
+            </p>
+          </div>
+        )}
+
         {errorMsg && <ErrorState compact message={errorMsg} />}
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
@@ -266,8 +313,9 @@ export default function RegisterPage() {
             fullWidth
             loading={submitting}
             loadingText="Creating account..."
+            disabled={submitCooldown > 0}
           >
-            Create account
+            {submitCooldown > 0 ? `Try again in ${submitCooldown}s` : "Create account"}
           </Button>
         </form>
       </CardContent>

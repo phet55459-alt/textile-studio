@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState, type FormEvent } from "react";
+import { Suspense, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { ErrorState, SkeletonCard } from "@/components/feedback/states";
 import { DotGrid, ShinyText, SpotlightCard } from "@/components/react-bits";
@@ -34,6 +34,7 @@ function LoginFormContent() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [unconfirmedEmail, setUnconfirmedEmail] = useState<string | null>(null);
   const [linkNotice, setLinkNotice] = useState<{
@@ -109,9 +110,10 @@ function LoginFormContent() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting) {
+    if (submitting || submittingRef.current) {
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorMsg(null);
     setUnconfirmedEmail(null);
@@ -138,6 +140,7 @@ function LoginFormContent() {
         );
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }

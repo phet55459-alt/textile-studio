@@ -366,6 +366,8 @@ def test_supabase_auth_provider_maps_signup_and_login_errors() -> None:
     assert rate_exc.value.status_code == 429
     assert rate_exc.value.code == "AUTH_PROVIDER_RATE_LIMITED"
     assert rate_exc.value.headers == {"Retry-After": "60"}
+    assert "temporary sending limit" in rate_exc.value.message.lower()
+    assert rate_exc.value.message.lower() != "email rate limit exceeded"
 
     unconfirmed_provider = _provider_with_response(
         "/auth/v1/token",

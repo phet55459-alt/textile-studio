@@ -236,9 +236,10 @@ class SupabaseAuthProvider:
                 raise RateLimitError(
                     code="AUTH_PROVIDER_RATE_LIMITED",
                     message=(
-                        provider_msg
-                        or "Too many signup or confirmation email attempts. "
-                        "Please wait a minute and try again."
+                        "The email verification service reached its temporary sending limit. "
+                        "Please wait a few minutes before trying again. If you already registered "
+                        "this email, check your Inbox/Spam folder or ask an admin to confirm "
+                        "your account."
                     ),
                     retry_after_seconds=self._parse_retry_after_seconds(response),
                 )

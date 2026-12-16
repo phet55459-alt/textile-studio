@@ -565,4 +565,78 @@ describe("Phase 3 auth, protected routes, CSRF, and permission-aware UI tests", 
     expect(await screen.findByText(/temporarily rate-limited/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Resend available in 90s/i })).toBeDisabled();
   });
+
+  it("skips /api/v1/me and /api/v1/auth/refresh on /register when logged out and handles 429 + duplicate clicks cleanly", async () => {
+    mockPathname = "/register";
+    let registerCalls = 0;
+    let resolveRegister!: (val: Response) => void;
+    const pendingRegister = new Promise<Response>((resolve) => {
+      resolveRegister = resolve;
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/config")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ auth_provider: "supabase", allow_self_registration: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/api/v1/auth/register")) {
+        registerCalls += 1;
+        return pendingRegister;
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+
+    render(
+      <AuthProvider>
+        <RegisterPage />
+      </AuthProvider>
+    );
+
+    fireEvent.change(await screen.findByLabelText(/Full name/i), {
+      target: { value: "Het Patel" },
+    });
+    fireEvent.change(screen.getByLabelText(/Work email/i), {
+      target: { value: "het4578@gmail.com" },
+    });
+    fireEvent.change(screen.getByLabelText(/^Password/i), {
+      target: { value: "StrongPassword123!" },
+    });
+
+    // No spurious /me or /refresh requests while logged out on /register
+    expect(fetchSpy.mock.calls.some((call) => String(call[0]).endsWith("/api/v1/me"))).toBe(false);
+    expect(
+      fetchSpy.mock.calls.some((call) => String(call[0]).endsWith("/api/v1/auth/refresh"))
+    ).toBe(false);
+
+    // Double submit within same tick -> only 1 POST /api/v1/auth/register sent
+    const submitBtn = screen.getByRole("button", { name: /Create account/i });
+    fireEvent.click(submitBtn);
+    fireEvent.click(submitBtn);
+    expect(registerCalls).toBe(1);
+
+    resolveRegister(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "AUTH_PROVIDER_RATE_LIMITED",
+            message:
+              "The email verification service reached its temporary sending limit. Please wait a few minutes before trying again.",
+            details: { retry_after_seconds: 90 },
+          },
+        }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "90" },
+        }
+      )
+    );
+
+    expect(await screen.findByText(/Email sending limit reached/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Try again in 90s/i })).toBeDisabled();
+  });
 });
