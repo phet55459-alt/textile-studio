@@ -16,6 +16,7 @@ from app.core.errors import (
     BadRequestError,
     ConflictError,
     ForbiddenError,
+    RateLimitError,
     ServiceUnavailableError,
     UnauthorizedError,
 )
@@ -131,6 +132,18 @@ class SupabaseAuthProvider:
         msg = str(raw_msg).strip()[:240] if isinstance(raw_msg, str) and raw_msg.strip() else None
         return error_code, msg
 
+    @staticmethod
+    def _parse_retry_after_seconds(response: httpx.Response, default: int = 60) -> int:
+        raw = response.headers.get("Retry-After")
+        if raw:
+            try:
+                parsed = int(float(raw.strip()))
+                if parsed > 0:
+                    return min(parsed, 3600)
+            except ValueError:
+                pass
+        return default
+
     def authenticate(self, *, email: str, password: str) -> AuthenticatedIdentity:
         response = self._post_auth(
             "/auth/v1/token?grant_type=password",
@@ -153,9 +166,10 @@ class SupabaseAuthProvider:
                 message="Invalid email or password.",
             )
         if response.status_code == 429:
-            raise ServiceUnavailableError(
+            raise RateLimitError(
                 code="AUTH_PROVIDER_RATE_LIMITED",
                 message="Authentication service rate limit reached. Please try again shortly.",
+                retry_after_seconds=self._parse_retry_after_seconds(response),
             )
         if response.status_code >= 500:
             raise ServiceUnavailableError(
@@ -219,12 +233,14 @@ class SupabaseAuthProvider:
                 "over_email_send_rate_limit",
                 "over_request_rate_limit",
             }:
-                raise ServiceUnavailableError(
+                raise RateLimitError(
                     code="AUTH_PROVIDER_RATE_LIMITED",
                     message=(
                         provider_msg
-                        or "Too many signup or confirmation email attempts. Try again shortly."
+                        or "Too many signup or confirmation email attempts. "
+                        "Please wait a minute and try again."
                     ),
+                    retry_after_seconds=self._parse_retry_after_seconds(response),
                 )
             if error_code in {"signup_disabled", "email_provider_disabled"} or (
                 response.status_code == 403 and error_code != "weak_password"
@@ -301,13 +317,16 @@ class SupabaseAuthProvider:
                 code="AUTH_PROVIDER_UNAVAILABLE",
                 message="Authentication service is temporarily unavailable.",
             )
+        rate_limit_msg = (
+            "The email provider temporarily rate-limited confirmation emails. "
+            "Wait a minute, check your Inbox/Spam folder, "
+            "or ask an admin to confirm your account."
+        )
         if response.status_code == 429:
-            raise ServiceUnavailableError(
+            raise RateLimitError(
                 code="AUTH_PROVIDER_RATE_LIMITED",
-                message=(
-                    "Too many confirmation email requests. "
-                    "Please wait a few minutes and try again."
-                ),
+                message=rate_limit_msg,
+                retry_after_seconds=self._parse_retry_after_seconds(response),
             )
         if response.status_code >= 400:
             error_code, _ = self._extract_error_info(response)
@@ -317,11 +336,26 @@ class SupabaseAuthProvider:
                 error_code,
             )
             if error_code in {"over_email_send_rate_limit", "over_request_rate_limit"}:
-                raise ServiceUnavailableError(
+                raise RateLimitError(
                     code="AUTH_PROVIDER_RATE_LIMITED",
+                    message=rate_limit_msg,
+                    retry_after_seconds=self._parse_retry_after_seconds(response),
+                )
+            if error_code == "email_address_invalid":
+                raise BadRequestError(
+                    code="EMAIL_DELIVERY_REJECTED",
                     message=(
-                        "Too many confirmation email requests. "
-                        "Please wait a few minutes and try again."
+                        "The email provider rejected this address and no email was sent. "
+                        "Double-check the email spelling or ask an admin to verify your account."
+                    ),
+                    details={"provider_error_code": error_code},
+                )
+            if error_code in {"email_provider_disabled", "signup_disabled"}:
+                raise ForbiddenError(
+                    code="EMAIL_CONFIRMATION_UNAVAILABLE",
+                    message=(
+                        "Confirmation emails are currently disabled. "
+                        "Ask an admin to confirm your account."
                     ),
                 )
             # Do not enumerate whether an account exists or is already confirmed.

@@ -63,18 +63,21 @@ export class ApiClientError extends Error {
   readonly statusCode: number;
   public readonly code: string;
   public readonly requestId: string | null;
+  public readonly retryAfterSeconds: number | null;
 
   constructor(options: {
     message: string;
     statusCode: number;
     code: string;
     requestId?: string | null;
+    retryAfterSeconds?: number | null;
   }) {
     super(options.message);
     this.name = "ApiClientError";
     this.statusCode = options.statusCode;
     this.code = options.code;
     this.requestId = options.requestId ?? null;
+    this.retryAfterSeconds = options.retryAfterSeconds ?? null;
   }
 }
 
@@ -321,18 +324,34 @@ async function requestJson<T>(path: string, init?: RequestInit, allowRefresh = t
         onSessionExpiredListener?.();
       }
     }
+    const rawRetryAfter = response.headers.get("Retry-After");
+    let retryAfterSeconds: number | null = null;
+    if (rawRetryAfter) {
+      const parsed = Number.parseInt(rawRetryAfter.trim(), 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        retryAfterSeconds = parsed;
+      }
+    }
+    if (retryAfterSeconds === null && envelopeError?.details && typeof envelopeError.details === "object" && !Array.isArray(envelopeError.details)) {
+      const rawDetailRetry = (envelopeError.details as Record<string, unknown>).retry_after_seconds;
+      if (typeof rawDetailRetry === "number" && Number.isFinite(rawDetailRetry) && rawDetailRetry > 0) {
+        retryAfterSeconds = Math.ceil(rawDetailRetry);
+      }
+    }
     if (envelopeError) {
       throw new ApiClientError({
         message: envelopeError.message,
         statusCode: response.status,
         code: envelopeError.code,
         requestId: envelopeError.request_id ?? null,
+        retryAfterSeconds,
       });
     }
     throw new ApiClientError({
       message: `API request failed with status ${response.status}.`,
       statusCode: response.status,
       code: `HTTP_${response.status}`,
+      retryAfterSeconds,
     });
   }
 

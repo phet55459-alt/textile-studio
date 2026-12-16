@@ -386,6 +386,11 @@ def resend_confirmation(
     try:
         provider.resend_confirmation(email=payload.email)
     except AppError as exc:
+        provider_reason: str | None = None
+        if isinstance(exc.details, dict):
+            raw_provider_code = exc.details.get("provider_error_code")
+            if isinstance(raw_provider_code, str) and raw_provider_code.strip():
+                provider_reason = raw_provider_code.strip()
         _record_auth_security_event(
             db,
             email=payload.email,
@@ -393,7 +398,7 @@ def resend_confirmation(
             outcome=AuditOutcome.FAILURE,
             auth_provider=settings.auth_provider,
             client_ip=client_ip,
-            reason=exc.code.lower(),
+            reason=provider_reason or exc.code.lower(),
         )
         db.commit()
         raise

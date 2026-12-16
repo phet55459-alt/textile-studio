@@ -476,4 +476,93 @@ describe("Phase 3 auth, protected routes, CSRF, and permission-aware UI tests", 
     expect(screen.getByRole("button", { name: /Resend in 60s/i })).toBeDisabled();
     expect(screen.getByRole("link", { name: /Go to sign in/i })).toHaveAttribute("href", "/login");
   });
+
+  it("sets cooldown and shows warning on resend 429 rate limit and honest error on EMAIL_DELIVERY_REJECTED", async () => {
+    mockPathname = "/login";
+    let resendAttempt = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/config")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ auth_provider: "supabase", allow_self_registration: true }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/api/v1/auth/login")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "EMAIL_NOT_CONFIRMED",
+                message: "Confirm your email address before signing in.",
+              },
+            }),
+            { status: 401, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (url.endsWith("/api/v1/auth/resend-confirmation")) {
+        resendAttempt += 1;
+        if (resendAttempt === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: "EMAIL_DELIVERY_REJECTED",
+                  message:
+                    "The email provider rejected this address and no email was sent. Double-check the email spelling or ask an admin to verify your account.",
+                },
+              }),
+              { status: 400, headers: { "Content-Type": "application/json" } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "AUTH_PROVIDER_RATE_LIMITED",
+                message:
+                  "The email provider temporarily rate-limited confirmation emails. Wait a minute, check your Inbox/Spam folder, or ask an admin to confirm your account.",
+                details: { retry_after_seconds: 90 },
+              },
+            }),
+            {
+              status: 429,
+              headers: {
+                "Content-Type": "application/json",
+                "Retry-After": "90",
+              },
+            }
+          )
+        );
+      }
+      return Promise.resolve(new Response(null, { status: 401 }));
+    });
+
+    render(
+      <AuthProvider>
+        <LoginPage />
+      </AuthProvider>
+    );
+
+    fireEvent.change(await screen.findByLabelText(/Work email/i), {
+      target: { value: "trianox0@gmail.com" },
+    });
+    fireEvent.change(screen.getByLabelText(/^Password/i), {
+      target: { value: "StrongPassword123!" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Sign in$/i }));
+
+    // 1. First click -> honest 400 EMAIL_DELIVERY_REJECTED error banner (button stays enabled)
+    fireEvent.click(await screen.findByRole("button", { name: /Resend confirmation email/i }));
+    expect(await screen.findByText(/no email was sent/i)).toBeInTheDocument();
+
+    // 2. Second click -> 429 rate limit sets 90s cooldown and shows amber status notice
+    fireEvent.click(screen.getByRole("button", { name: /Resend confirmation email/i }));
+    expect(await screen.findByText(/temporarily rate-limited/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Resend available in 90s/i })).toBeDisabled();
+  });
 });

@@ -42,7 +42,7 @@ function LoginFormContent() {
   } | null>(null);
   const [resending, setResending] = useState(false);
   const [resendFeedback, setResendFeedback] = useState<{
-    kind: "success" | "error";
+    kind: "success" | "warning" | "error";
     message: string;
   } | null>(null);
   const [resendCooldown, setResendCooldown] = useState(0);
@@ -161,13 +161,22 @@ function LoginFormContent() {
       setResendFeedback({ kind: "success", message: res.message });
       setResendCooldown(RESEND_COOLDOWN_SECONDS);
     } catch (error) {
-      setResendFeedback({
-        kind: "error",
-        message:
-          error instanceof ApiClientError
-            ? error.message
-            : "Could not resend confirmation email. Try again shortly.",
-      });
+      if (
+        error instanceof ApiClientError &&
+        (error.statusCode === 429 || error.code === "AUTH_PROVIDER_RATE_LIMITED")
+      ) {
+        const waitSeconds = Math.max(error.retryAfterSeconds ?? RESEND_COOLDOWN_SECONDS, RESEND_COOLDOWN_SECONDS);
+        setResendCooldown(waitSeconds);
+        setResendFeedback({ kind: "warning", message: error.message });
+      } else {
+        setResendFeedback({
+          kind: "error",
+          message:
+            error instanceof ApiClientError
+              ? error.message
+              : "Could not resend confirmation email. Try again shortly.",
+        });
+      }
     } finally {
       setResending(false);
     }
@@ -268,7 +277,9 @@ function LoginFormContent() {
               className={
                 resendFeedback.kind === "success"
                   ? "rounded-md border border-status-successBorder bg-status-successBg p-3 text-sm text-status-successText"
-                  : "rounded-md border border-status-errorBorder bg-status-errorBg p-3 text-sm text-status-errorText"
+                  : resendFeedback.kind === "warning"
+                    ? "rounded-md border border-status-warningBorder bg-status-warningBg p-3 text-sm text-status-warningText"
+                    : "rounded-md border border-status-errorBorder bg-status-errorBg p-3 text-sm text-status-errorText"
               }
             >
               {resendFeedback.message}

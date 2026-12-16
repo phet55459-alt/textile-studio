@@ -297,7 +297,7 @@ def test_supabase_auth_provider_maps_signup_and_login_errors() -> None:
     from app.core.errors import (
         BadRequestError,
         ConflictError,
-        ServiceUnavailableError,
+        RateLimitError,
         UnauthorizedError,
     )
 
@@ -359,11 +359,13 @@ def test_supabase_auth_provider_maps_signup_and_login_errors() -> None:
         429,
         {"error_code": "over_email_send_rate_limit", "msg": "Email rate limit exceeded"},
     )
-    with pytest.raises(ServiceUnavailableError) as rate_exc:
+    with pytest.raises(RateLimitError) as rate_exc:
         rate_provider.register(
             email="rate@example.com", password="StrongPassword123!", full_name="A"
         )
+    assert rate_exc.value.status_code == 429
     assert rate_exc.value.code == "AUTH_PROVIDER_RATE_LIMITED"
+    assert rate_exc.value.headers == {"Retry-After": "60"}
 
     unconfirmed_provider = _provider_with_response(
         "/auth/v1/token",
@@ -407,10 +409,21 @@ def test_email_confirmation_redirect_resend_audit_reason_and_no_duplicate_worksp
             if body.get("email") == "ratelimit@studio.test":
                 return httpx.Response(
                     429,
+                    headers={"Retry-After": "90"},
                     json={
                         "error_code": "over_email_send_rate_limit",
                         "msg": "Email rate limit exceeded",
                     },
+                )
+            if body.get("email") == "rejected@studio.test":
+                return httpx.Response(
+                    400,
+                    json={"error_code": "email_address_invalid", "msg": "Email address invalid"},
+                )
+            if body.get("email") == "disabled@studio.test":
+                return httpx.Response(
+                    403,
+                    json={"error_code": "email_provider_disabled"},
                 )
             if body.get("email") == "unknown@studio.test":
                 return httpx.Response(400, json={"error_code": "validation_failed"})
@@ -569,13 +582,31 @@ def test_email_confirmation_redirect_resend_audit_reason_and_no_duplicate_worksp
             assert resend_unknown.status_code == 200
             assert resend_unknown.json()["sent"] is True
 
-            # Supabase 429 rate limit surfaces as 503 AUTH_PROVIDER_RATE_LIMITED
+            # Supabase email_address_invalid MUST return honest 400 EMAIL_DELIVERY_REJECTED
+            resend_invalid = client.post(
+                "/api/v1/auth/resend-confirmation",
+                json={"email": "rejected@studio.test"},
+            )
+            assert resend_invalid.status_code == 400
+            assert resend_invalid.json()["error"]["code"] == "EMAIL_DELIVERY_REJECTED"
+            assert "no email was sent" in resend_invalid.json()["error"]["message"].lower()
+
+            # Supabase email_provider_disabled MUST return 403 EMAIL_CONFIRMATION_UNAVAILABLE
+            resend_disabled = client.post(
+                "/api/v1/auth/resend-confirmation",
+                json={"email": "disabled@studio.test"},
+            )
+            assert resend_disabled.status_code == 403
+            assert resend_disabled.json()["error"]["code"] == "EMAIL_CONFIRMATION_UNAVAILABLE"
+
+            # Supabase 429 rate limit surfaces as HTTP 429 AUTH_PROVIDER_RATE_LIMITED + Retry-After
             resend_rl = client.post(
                 "/api/v1/auth/resend-confirmation",
                 json={"email": "ratelimit@studio.test"},
             )
-            assert resend_rl.status_code == 503
+            assert resend_rl.status_code == 429
             assert resend_rl.json()["error"]["code"] == "AUTH_PROVIDER_RATE_LIMITED"
+            assert resend_rl.headers.get("Retry-After") == "90"
     finally:
         engine.dispose()
         get_rate_limiter().reset()
