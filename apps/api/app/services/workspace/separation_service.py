@@ -1,6 +1,7 @@
 """Request-independent domain services for Phase 8 colour separation and plate generation."""
 
 import logging
+import time
 import uuid
 from typing import Any, Literal, cast
 
@@ -37,6 +38,7 @@ from app.core.enums import (
     RevisionStatus,
 )
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.core.monitoring import report_worker_exception
 from app.db.base import utcnow
 from app.models.processing import Palette, ProcessingRun, Revision
 from app.models.separation import Plate, SeparationSet
@@ -700,11 +702,14 @@ def execute_separation_run(
 ) -> None:
     """Worker generating immutable binary plate masks and composite cleanly off-thread."""
     created_keys: list[str] = []
+    started_mono = time.monotonic()
+    run_job_id: uuid.UUID | None = None
     with session_factory() as db:
         try:
             run = db.scalar(select(ProcessingRun).where(ProcessingRun.id == run_id))
             if run is None or run.status == ProcessingStatus.CANCELLED:
                 return
+            run_job_id = run.job_id
 
             run.status = ProcessingStatus.RUNNING
             run.started_at = run.started_at or utcnow()
@@ -1104,8 +1109,17 @@ def execute_separation_run(
                 error_code=exc.code,
                 error_message=exc.message,
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("Unexpected error during colour separation run %s", run_id)
+            report_worker_exception(
+                exc=exc,
+                stage="colour_separation",
+                run_id=run_id,
+                settings=settings,
+                job_id=run_job_id,
+                error_code="SEPARATION_EXECUTION_FAILED",
+                duration_ms=int((time.monotonic() - started_mono) * 1000),
+            )
             db.rollback()
             _cleanup_created_keys(storage, created_keys)
             _mark_separation_terminal_state(

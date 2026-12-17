@@ -156,12 +156,13 @@ def _error_response(
     message: str,
     details: dict[str, Any] | list[dict[str, Any]] | None = None,
     headers: dict[str, str] | None = None,
+    request_id: str | None = None,
 ) -> JSONResponse:
     envelope = ApiErrorEnvelope(
         error=ApiErrorDetail(
             code=code,
             message=message,
-            request_id=request_id_ctx.get(),
+            request_id=request_id if request_id is not None else request_id_ctx.get(),
             details=details,
         )
     )
@@ -210,10 +211,11 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled application error: %s", type(exc).__name__)
+        req_id = request_id_ctx.get() or getattr(request.state, "request_id", None)
         settings_provider = request.app.dependency_overrides.get(get_settings, get_settings)
         report_unexpected_error(
             exc=exc,
-            request_id=request_id_ctx.get(),
+            request_id=req_id,
             route=request.url.path,
             method=request.method,
             settings=settings_provider(),
@@ -222,4 +224,6 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=500,
             code="INTERNAL_ERROR",
             message="An unexpected internal error occurred.",
+            headers={"X-Request-ID": req_id} if req_id else None,
+            request_id=req_id,
         )

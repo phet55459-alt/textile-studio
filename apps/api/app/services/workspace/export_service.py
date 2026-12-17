@@ -54,6 +54,7 @@ from app.core.errors import (
     NotFoundError,
     UnauthorizedError,
 )
+from app.core.monitoring import report_worker_exception
 from app.core.security import create_signed_download_token, verify_signed_download_token
 from app.db.base import utcnow
 from app.models.identity import Organization, OrganizationMembership, Role, User
@@ -613,6 +614,8 @@ def execute_export_run(
 ) -> None:
     """Worker generating, validating, and privately storing Phase 11 deliverables cleanly."""
     created_keys: list[str] = []
+    started_mono = time.monotonic()
+    run_job_id: uuid.UUID | None = None
     with session_factory() as db:
         exp: Export | None = None
         run: ProcessingRun | None = None
@@ -621,6 +624,7 @@ def execute_export_run(
             exp = db.scalar(select(Export).where(Export.processing_run_id == run_id))
             if run is None or exp is None or run.status == ProcessingStatus.CANCELLED:
                 return
+            run_job_id = exp.job_id
 
             run.status = ProcessingStatus.RUNNING
             run.started_at = run.started_at or utcnow()
@@ -879,6 +883,15 @@ def execute_export_run(
             else:
                 err_code = "EXPORT_BUILD_FAILED"
                 err_msg = "Export packaging failed due to a server processing error."
+                report_worker_exception(
+                    exc=exc,
+                    stage="export_build",
+                    run_id=run_id,
+                    settings=settings,
+                    job_id=run_job_id,
+                    error_code=err_code,
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                )
             logger.exception("Phase 11 export run %s failed (%s)", run_id, err_code)
             with session_factory() as err_db:
                 err_run = err_db.scalar(select(ProcessingRun).where(ProcessingRun.id == run_id))

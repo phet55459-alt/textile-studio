@@ -126,6 +126,10 @@ class Settings(BaseSettings):
     forwarded_allow_ips: str = "127.0.0.1"
     error_monitoring_webhook_url: SecretStr | None = None
     error_monitoring_timeout_seconds: float = Field(default=2.0, ge=0.2, le=10.0)
+    sentry_dsn: SecretStr | None = None
+    sentry_environment: str | None = None
+    sentry_traces_sample_rate: float = Field(default=0.1, ge=0.0, le=1.0)
+    sentry_release: str | None = None
     temp_file_max_age_hours: int = Field(default=24, ge=1, le=720)
 
     @property

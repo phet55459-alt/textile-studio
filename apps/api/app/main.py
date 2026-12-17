@@ -23,6 +23,7 @@ from app.core.config import Settings, get_settings
 from app.core.deployment import assert_deployment_settings_valid
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, request_id_ctx
+from app.core.monitoring import init_sentry
 from app.db.session import build_session_factory, get_cached_engine
 from app.services.tasks.reconciliation import reconcile_interrupted_tasks_on_startup
 
@@ -33,6 +34,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     settings = settings_override or get_settings()
     configure_logging(level=settings.log_level, log_format=settings.log_format)
+    init_sentry(settings)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -105,6 +107,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
         req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        request.state.request_id = req_id
         token = request_id_ctx.set(req_id)
         try:
             response = await call_next(request)

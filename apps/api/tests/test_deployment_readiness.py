@@ -3,18 +3,36 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import logging
 import os
 import sys
 import time
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
+import sentry_sdk
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sentry_sdk.envelope import Envelope
+from sentry_sdk.integrations.fastapi import FastApiIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
+from sentry_sdk.transport import Transport
 
 from app.core.config import Settings
 from app.core.deployment import validate_deployment_settings
-from app.core.monitoring import SanitizedErrorEvent, clear_error_hooks, register_error_hook
+from app.core.errors import UnauthorizedError
+from app.core.monitoring import (
+    SanitizedErrorEvent,
+    clear_error_hooks,
+    init_sentry,
+    register_error_hook,
+    report_worker_exception,
+    scrub_sentry_event,
+)
 from app.main import create_app
 from app.services.storage.backend import LocalStorageBackend, StorageCheckResult
 from app.services.storage.cleanup import run_storage_retention_cleanup
@@ -274,3 +292,224 @@ def test_local_backup_restore_drill_passes() -> None:
     assert result.objects_verified == 1
     assert result.tables_verified >= 20
     assert result.alembic_head == "20261208_0015"
+
+
+def test_sentry_init_noop_without_dsn_and_in_test_mode() -> None:
+    assert init_sentry(Settings(app_env="production", sentry_dsn=None)) is False
+    assert init_sentry(Settings(app_env="production", sentry_dsn=SecretStr("   "))) is False
+    assert (
+        init_sentry(
+            Settings(
+                app_env="test",
+                sentry_dsn=SecretStr("https://public@example.ingest.sentry.io/123"),
+            )
+        )
+        is False
+    )
+
+
+def test_scrub_sentry_event_removes_pii_cookies_body_headers_and_frame_vars() -> None:
+    raw_event: dict[str, Any] = {
+        "request": {
+            "url": "https://api.example.com/api/v1/exports?token=secret-tok&ok=1",
+            "query_string": "access_token=jwt-query&page=2",
+            "cookies": {"session": "cookie-secret"},
+            "data": {"password": "pw", "artwork_bytes": "PNGDATA"},
+            "env": {"DATABASE_URL": "postgresql://u:p@host/db"},
+            "headers": {
+                "Authorization": "Bearer super.jwt.token",
+                "Cookie": "session=cookie-secret",
+                "X-CSRF-Token": "csrf-secret",
+                "X-API-Key": "api-secret",
+                "apikey": "sb-secret",
+                "X-Safe": "ok",
+            },
+        },
+        "user": {
+            "id": "usr-opaque-1",
+            "email": "designer@example.com",
+            "ip_address": "203.0.113.10",
+            "username": "designer",
+            "name": "Jane Doe",
+        },
+        "exception": {
+            "values": [
+                {
+                    "type": "RuntimeError",
+                    "value": (
+                        r"Open C:\secret\design.psd failed for owner@example.com "
+                        "postgresql://admin:dbpass@db.internal:5432/prod"
+                    ),
+                    "stacktrace": {
+                        "frames": [
+                            {
+                                "filename": "worker.py",
+                                "vars": {"raw_password": "hidden"},
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+        "extra": {"token": "extra-secret", "stage": "export_build"},
+        "breadcrumbs": {
+            "values": [
+                {
+                    "message": "Login failed for alice@example.com password=mysecret",
+                    "data": {"authorization": "Bearer abc", "ok": True},
+                }
+            ]
+        },
+    }
+
+    scrubbed = scrub_sentry_event(raw_event, None)
+    serialized = json.dumps(scrubbed)
+
+    assert "cookies" not in scrubbed["request"]
+    assert "env" not in scrubbed["request"]
+    assert scrubbed["request"]["data"] == "[OMITTED]"
+    assert scrubbed["request"]["headers"]["Authorization"] == "[REDACTED]"
+    assert scrubbed["request"]["headers"]["Cookie"] == "[REDACTED]"
+    assert scrubbed["request"]["headers"]["X-CSRF-Token"] == "[REDACTED]"
+    assert scrubbed["request"]["headers"]["X-API-Key"] == "[REDACTED]"
+    assert scrubbed["request"]["headers"]["apikey"] == "[REDACTED]"
+    assert scrubbed["request"]["headers"]["X-Safe"] == "ok"
+    assert scrubbed["user"] == {"id": "usr-opaque-1"}
+    assert "vars" not in scrubbed["exception"]["values"][0]["stacktrace"]["frames"][0]
+    assert scrubbed["extra"]["token"] == "[REDACTED]"
+    assert scrubbed["extra"]["stage"] == "export_build"
+    assert scrubbed["breadcrumbs"]["values"][0]["data"]["authorization"] == "[REDACTED]"
+    assert scrubbed["breadcrumbs"]["values"][0]["data"]["ok"] is True
+
+    for forbidden in (
+        "secret-tok",
+        "jwt-query",
+        "cookie-secret",
+        "PNGDATA",
+        "super.jwt.token",
+        "csrf-secret",
+        "api-secret",
+        "sb-secret",
+        "designer@example.com",
+        "203.0.113.10",
+        "owner@example.com",
+        "dbpass",
+        r"C:\secret",
+        "raw_password",
+        "extra-secret",
+        "alice@example.com",
+        "mysecret",
+    ):
+        assert forbidden not in serialized
+
+
+def test_sentry_captures_500_and_worker_exception_and_ignores_401_422(tmp_path: Path) -> None:
+    captured_events: list[dict[str, Any]] = []
+
+    class _RecordingTransport(Transport):
+        def capture_envelope(self, envelope: Envelope) -> None:
+            event = envelope.get_event()
+            if event is not None:
+                captured_events.append(dict(event))
+
+    settings = Settings(
+        app_env="test",
+        database_url=f"sqlite:///{(tmp_path / 'sentry.db').as_posix()}",
+        local_storage_path=str(tmp_path / "storage"),
+    )
+
+    try:
+        sentry_sdk.init(
+            dsn="https://public@example.ingest.sentry.io/123",
+            environment="test-sentry",
+            send_default_pii=False,
+            include_local_variables=False,
+            max_request_body_size="never",
+            before_send=scrub_sentry_event,
+            transport=_RecordingTransport(),
+            integrations=[
+                FastApiIntegration(transaction_style="endpoint"),
+                SqlalchemyIntegration(),
+                LoggingIntegration(level=logging.INFO, event_level=None),
+            ],
+        )
+        app = create_app(settings)
+
+        @app.get("/api/v1/_sentry-unauth")
+        def _unauth() -> None:
+            raise UnauthorizedError(code="INVALID_CREDENTIALS", message="Invalid credentials.")
+
+        @app.get("/api/v1/_sentry-validate")
+        def _validate(count: int) -> dict[str, int]:
+            return {"count": count}
+
+        @app.get("/api/v1/_sentry-crash")
+        def _crash() -> None:
+            pw = "super" + "secret"
+            tok = "header.pay" + "load.sig"
+            addr = "user" + "@example.com"
+            path = "C:\\pri" + "vate\\org\\art.psd"
+            raise RuntimeError(
+                f"Read {path} failed for {addr} "
+                f"postgresql+psycopg://admin:{pw}@db.internal:5432/prod "
+                f"Bearer {tok}"
+            )
+
+        client = TestClient(app, raise_server_exceptions=False)
+        assert client.get("/api/v1/_sentry-unauth").status_code == 401
+        assert client.get("/api/v1/_sentry-validate?count=abc").status_code == 422
+        assert captured_events == []
+
+        crash_response = client.get(
+            "/api/v1/_sentry-crash",
+            headers={
+                "Authorization": "Bearer live.jwt.token",
+                "Cookie": "ts_session=secret-cookie",
+                "X-CSRF-Token": "csrf-val",
+            },
+        )
+        assert crash_response.status_code == 500
+        assert len(captured_events) == 1
+        http_event = captured_events[0]
+        body_request_id = crash_response.json()["error"]["request_id"]
+        assert body_request_id
+        assert crash_response.headers["X-Request-ID"] == body_request_id
+        assert http_event["tags"]["route"] == "/api/v1/_sentry-crash"
+        assert http_event["tags"]["method"] == "GET"
+        assert http_event["tags"]["request_id"] == body_request_id
+        http_json = json.dumps(http_event)
+        for forbidden in (
+            "supersecret",
+            "header.payload.sig",
+            "live.jwt.token",
+            "secret-cookie",
+            "csrf-val",
+            "user@example.com",
+            r"C:\private",
+        ):
+            assert forbidden not in http_json
+
+        worker_pw = "worker" + "pass"
+        worker_path = "/var/" + "data/art.png"
+        report_worker_exception(
+            exc=RuntimeError(f"Worker crash {worker_path} password={worker_pw}"),
+            stage="colour_separation",
+            run_id="run-42",
+            settings=settings,
+            job_id="job-9",
+            error_code="SEPARATION_EXECUTION_FAILED",
+            duration_ms=1234,
+        )
+        assert len(captured_events) == 2
+        worker_event = captured_events[1]
+        assert worker_event["tags"]["processing_stage"] == "colour_separation"
+        assert worker_event["tags"]["run_id"] == "run-42"
+        assert worker_event["tags"]["job_id"] == "job-9"
+        assert worker_event["tags"]["error_code"] == "SEPARATION_EXECUTION_FAILED"
+        assert worker_event["tags"]["duration_ms"] == "1234"
+        worker_json = json.dumps(worker_event)
+        assert worker_pw not in worker_json
+        assert "/var/data" not in worker_json
+        assert "[PATH]" in worker_json
+    finally:
+        sentry_sdk.init(dsn=None)

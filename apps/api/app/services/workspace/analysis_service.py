@@ -2,6 +2,7 @@
 
 import logging
 import re
+import time
 import uuid
 from typing import Any, Literal, cast
 
@@ -42,6 +43,7 @@ from app.core.enums import (
     ProcessingTaskType,
 )
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.core.monitoring import report_worker_exception
 from app.db.base import utcnow
 from app.models.processing import Palette, PaletteEntry, ProcessingRun, Revision
 from app.models.workspace import ArtworkAsset, Job
@@ -352,6 +354,8 @@ def execute_analysis_run(
     storage: PrivateStorageBackend,
 ) -> None:
     """Execute a queued colour analysis task in a fresh database session."""
+    started_mono = time.monotonic()
+    run_job_id: uuid.UUID | None = None
     with session_factory() as db:
         run = db.scalar(select(ProcessingRun).where(ProcessingRun.id == run_id))
         if run is None:
@@ -359,6 +363,7 @@ def execute_analysis_run(
             return
         if run.status not in (ProcessingStatus.QUEUED, ProcessingStatus.RUNNING):
             return
+        run_job_id = run.job_id
 
         run.status = ProcessingStatus.RUNNING
         run.started_at = utcnow()
@@ -613,8 +618,17 @@ def execute_analysis_run(
                 error_code=exc.code,
                 error_message=exc.message,
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("Unexpected failure while executing colour analysis run %s", run_id)
+            report_worker_exception(
+                exc=exc,
+                stage="colour_analysis",
+                run_id=run_id,
+                settings=settings,
+                job_id=run_job_id,
+                error_code="ANALYSIS_EXECUTION_FAILED",
+                duration_ms=int((time.monotonic() - started_mono) * 1000),
+            )
             db.rollback()
             _mark_run_failed(
                 db,
