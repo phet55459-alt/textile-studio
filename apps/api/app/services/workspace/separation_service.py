@@ -38,7 +38,7 @@ from app.core.enums import (
     RevisionStatus,
 )
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
-from app.core.monitoring import report_worker_exception
+from app.core.monitoring import report_worker_exception, trim_process_memory
 from app.db.base import utcnow
 from app.models.processing import Palette, ProcessingRun, Revision
 from app.models.separation import Plate, SeparationSet
@@ -1129,6 +1129,7 @@ def execute_separation_run(
                 error_code="SEPARATION_EXECUTION_FAILED",
                 error_message="Separation plate generation encountered an unexpected error. Retry.",
             )
+    trim_process_memory()
 
 
 def cancel_separation_run(

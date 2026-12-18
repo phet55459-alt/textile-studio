@@ -54,7 +54,7 @@ from app.core.errors import (
     NotFoundError,
     UnauthorizedError,
 )
-from app.core.monitoring import report_worker_exception
+from app.core.monitoring import report_worker_exception, trim_process_memory
 from app.core.security import create_signed_download_token, verify_signed_download_token
 from app.db.base import utcnow
 from app.models.identity import Organization, OrganizationMembership, Role, User
@@ -913,6 +913,7 @@ def execute_export_run(
                     err_exp.status = ProcessingStatus.FAILED
                     err_exp.completed_at = now
                 err_db.commit()
+    trim_process_memory()
 
 
 def _enqueue_export_record(

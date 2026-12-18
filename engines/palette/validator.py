@@ -265,6 +265,96 @@ def evaluate_palette_quality_summary(
     )
 
 
+def _ssim_gaussian_accumulate(
+    src_rgb: NDArray[np.uint8],
+    rec_rgb: NDArray[np.uint8],
+    visible_mask: NDArray[np.bool_],
+    *,
+    win: int,
+    sigma: float,
+) -> float:
+    """Compute exact separable Gaussian RGB SSIM over overlapping row strips (bounded RAM)."""
+    import cv2
+
+    h, w = visible_mask.shape
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    pad = (win // 2) + 1
+    strip_h = max(32, min(256, 262_144 // max(1, w)))
+    vis_total = 0
+    ch_sums = [0.0, 0.0, 0.0]
+
+    for y0 in range(0, h, strip_h):
+        y1 = min(h, y0 + strip_h)
+        sy0 = max(0, y0 - pad)
+        sy1 = min(h, y1 + pad)
+        iy0 = y0 - sy0
+        iy1 = iy0 + (y1 - y0)
+        vis_strip = visible_mask[y0:y1]
+        v_cnt = int(np.count_nonzero(vis_strip))
+        if v_cnt == 0:
+            continue
+        vis_total += v_cnt
+        vis_ext = visible_mask[sy0:sy1]
+        for c in range(3):
+            x = src_rgb[sy0:sy1, :, c].astype(np.float32)
+            y = np.where(vis_ext, rec_rgb[sy0:sy1, :, c].astype(np.float32), x)
+            mu_x = cv2.GaussianBlur(x, (win, win), sigma)
+            mu_y = cv2.GaussianBlur(y, (win, win), sigma)
+            mu_x2 = mu_x * mu_x
+            mu_y2 = mu_y * mu_y
+            mu_xy = mu_x * mu_y
+            sig_x2 = np.maximum(0.0, cv2.GaussianBlur(x * x, (win, win), sigma) - mu_x2)
+            sig_y2 = np.maximum(0.0, cv2.GaussianBlur(y * y, (win, win), sigma) - mu_y2)
+            sig_xy = cv2.GaussianBlur(x * y, (win, win), sigma) - mu_xy
+            ssim_map = ((2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)) / (
+                (mu_x2 + mu_y2 + c1) * (sig_x2 + sig_y2 + c2)
+            )
+            ch_sums[c] += float(np.sum(ssim_map[iy0:iy1][vis_strip], dtype=np.float64))
+    if vis_total == 0:
+        return 1.0
+    return float(sum(s / vis_total for s in ch_sums) / 3.0)
+
+
+def _ciede2000_for_pairs(uniq_k: NDArray[np.uint64]) -> NDArray[np.float64]:
+    """Compute exact CIEDE2000 for packed uint64 (src_rgb, rec_rgb) keys in bounded batches."""
+    de_uniq = np.zeros(len(uniq_k), dtype=np.float64)
+    if len(uniq_k) == 0:
+        return de_uniq
+    u_src = np.stack(
+        [
+            ((uniq_k >> 40) & 0xFF).astype(np.uint8),
+            ((uniq_k >> 32) & 0xFF).astype(np.uint8),
+            ((uniq_k >> 24) & 0xFF).astype(np.uint8),
+        ],
+        axis=1,
+    )
+    u_rec = np.stack(
+        [
+            ((uniq_k >> 16) & 0xFF).astype(np.uint8),
+            ((uniq_k >> 8) & 0xFF).astype(np.uint8),
+            (uniq_k & 0xFF).astype(np.uint8),
+        ],
+        axis=1,
+    )
+    same_u = np.all(u_src == u_rec, axis=1)
+    diff_idx = np.flatnonzero(~same_u)
+    if diff_idx.size > 0:
+        u_src_lab = srgb_to_lab(u_src[diff_idx])
+        u_rec_lab = srgb_to_lab(u_rec[diff_idx])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            import colour
+
+            for s in range(0, len(diff_idx), 16384):
+                e = min(len(diff_idx), s + 16384)
+                de_uniq[diff_idx[s:e]] = np.asarray(
+                    colour.delta_E(u_src_lab[s:e], u_rec_lab[s:e], method="CIE 2000"),
+                    dtype=np.float64,
+                )
+    return de_uniq
+
+
 def compute_reconstruction_fidelity(
     *,
     source_rgb: NDArray[np.uint8],
@@ -275,6 +365,7 @@ def compute_reconstruction_fidelity(
     """
     Compute full-canvas quantitative reconstruction fidelity metrics against source artwork.
 
+    Processes row strips so multi-megapixel canvases stay within bounded RAM (~<60 MB extra).
     Returns MAE, MSE, PSNR, Gaussian SSIM, boundary F1, boundary mean CIEDE2000,
     percentage of pixels within <= 5.0 CIEDE2000, and multi-layer overlapping pixel count.
     """
@@ -294,13 +385,26 @@ def compute_reconstruction_fidelity(
             "overlapping_pixels": 0,
         }
 
-    src_f = source_rgb.astype(np.float32)
     rec_rgb = reconstructed_rgba[:, :, :3]
-    rec_f = np.where(visible_mask[:, :, None], rec_rgb.astype(np.float32), src_f)
+    strip_h = max(32, min(256, 262_144 // max(1, w)))
 
-    diff_abs = np.abs(src_f[visible_mask] - rec_f[visible_mask])
-    mae_rgb = float(np.mean(diff_abs))
-    mse_rgb = float(np.mean(diff_abs * diff_abs))
+    # Chunked MAE / MSE (avoids full-frame float32 src/rec/diff copies).
+    abs_sum = 0.0
+    sq_sum = 0.0
+    for y0 in range(0, h, strip_h):
+        y1 = min(h, y0 + strip_h)
+        vm = visible_mask[y0:y1]
+        if not np.any(vm):
+            continue
+        diff = source_rgb[y0:y1][vm].astype(np.float32)
+        diff = diff - rec_rgb[y0:y1][vm].astype(np.float32)
+        np.abs(diff, out=diff)
+        abs_sum += float(np.sum(diff, dtype=np.float64))
+        sq_sum += float(np.sum(diff * diff, dtype=np.float64))
+        del diff
+    denom = float(vis_count) * 3.0
+    mae_rgb = abs_sum / denom
+    mse_rgb = sq_sum / denom
     psnr_db = (
         99.0
         if mse_rgb <= 1e-8
@@ -314,106 +418,95 @@ def compute_reconstruction_fidelity(
         win = min(7, h if h % 2 == 1 else h - 1, w if w % 2 == 1 else w - 1)
         win = max(3, win)
         sigma = 1.5 if win >= 7 else 0.9
-        c1 = (0.01 * 255.0) ** 2
-        c2 = (0.03 * 255.0) ** 2
-        ch_scores: list[float] = []
-        for c in range(3):
-            x = src_f[:, :, c]
-            y = rec_f[:, :, c]
-            mu_x = cv2.GaussianBlur(x, (win, win), sigma)
-            mu_y = cv2.GaussianBlur(y, (win, win), sigma)
-            mu_x2 = mu_x * mu_x
-            mu_y2 = mu_y * mu_y
-            mu_xy = mu_x * mu_y
-            sig_x2 = np.maximum(0.0, cv2.GaussianBlur(x * x, (win, win), sigma) - mu_x2)
-            sig_y2 = np.maximum(0.0, cv2.GaussianBlur(y * y, (win, win), sigma) - mu_y2)
-            sig_xy = cv2.GaussianBlur(x * y, (win, win), sigma) - mu_xy
-            ssim_map = ((2.0 * mu_xy + c1) * (2.0 * sig_xy + c2)) / (
-                (mu_x2 + mu_y2 + c1) * (sig_x2 + sig_y2 + c2)
-            )
-            ch_scores.append(float(np.mean(ssim_map[visible_mask])))
-        ssim_val = float(np.mean(ch_scores))
+        ssim_val = _ssim_gaussian_accumulate(
+            source_rgb, rec_rgb, visible_mask, win=win, sigma=sigma
+        )
 
-    # Boundary detection & edge localization
+    # Boundary detection & edge localization (compact uint8 strips + exact CIEDE2000).
     k3 = np.ones((3, 3), dtype=np.uint8)
-    src_g = cv2.cvtColor(source_rgb, cv2.COLOR_RGB2GRAY)
-    rec_masked = np.where(visible_mask[:, :, None], rec_rgb, source_rgb)
-    rec_g = cv2.cvtColor(rec_masked, cv2.COLOR_RGB2GRAY)
-    src_edge = (cv2.dilate(src_g, k3) - cv2.erode(src_g, k3) >= 18) & visible_mask
-    rec_edge = (cv2.dilate(rec_g, k3) - cv2.erode(rec_g, k3) >= 18) & visible_mask
-    src_e_cnt = int(np.count_nonzero(src_edge))
-    rec_e_cnt = int(np.count_nonzero(rec_edge))
+    src_e_cnt = 0
+    rec_e_cnt = 0
+    tp_p = 0
+    tp_r = 0
+    de_le5_count = 0
+    edge_de_sum = 0.0
+    edge_de_count = 0
+    edge_pad = 2
+
+    for y0 in range(0, h, strip_h):
+        y1 = min(h, y0 + strip_h)
+        sy0 = max(0, y0 - edge_pad)
+        sy1 = min(h, y1 + edge_pad)
+        iy0 = y0 - sy0
+        iy1 = iy0 + (y1 - y0)
+
+        src_strip = source_rgb[sy0:sy1]
+        rec_strip = rec_rgb[sy0:sy1]
+        vis_ext = visible_mask[sy0:sy1]
+        src_g = cv2.cvtColor(src_strip, cv2.COLOR_RGB2GRAY)
+        rec_masked = np.where(vis_ext[:, :, None], rec_strip, src_strip)
+        rec_g = cv2.cvtColor(rec_masked, cv2.COLOR_RGB2GRAY)
+        del rec_masked
+
+        src_edge_ext = ((cv2.dilate(src_g, k3) - cv2.erode(src_g, k3)) >= 18) & vis_ext
+        rec_edge_ext = ((cv2.dilate(rec_g, k3) - cv2.erode(rec_g, k3)) >= 18) & vis_ext
+        src_edge = src_edge_ext[iy0:iy1]
+        rec_edge = rec_edge_ext[iy0:iy1]
+        src_e_cnt += int(np.count_nonzero(src_edge))
+        rec_e_cnt += int(np.count_nonzero(rec_edge))
+        if np.any(rec_edge):
+            dil_src = cv2.dilate(src_edge_ext.astype(np.uint8), k3)[iy0:iy1] > 0
+            tp_p += int(np.count_nonzero(rec_edge & dil_src))
+        if np.any(src_edge):
+            dil_rec = cv2.dilate(rec_edge_ext.astype(np.uint8), k3)[iy0:iy1] > 0
+            tp_r += int(np.count_nonzero(src_edge & dil_rec))
+        del src_g, rec_g, src_edge_ext, rec_edge_ext, rec_edge
+
+        vm = visible_mask[y0:y1]
+        if not np.any(vm):
+            continue
+        vis_src_u8 = source_rgb[y0:y1][vm]
+        vis_rec_u8 = rec_rgb[y0:y1][vm]
+        edge_vis_mask = src_edge[vm]
+        pair_key = (
+            (vis_src_u8[:, 0].astype(np.uint64) << 40)
+            | (vis_src_u8[:, 1].astype(np.uint64) << 32)
+            | (vis_src_u8[:, 2].astype(np.uint64) << 24)
+            | (vis_rec_u8[:, 0].astype(np.uint64) << 16)
+            | (vis_rec_u8[:, 1].astype(np.uint64) << 8)
+            | vis_rec_u8[:, 2].astype(np.uint64)
+        )
+        del vis_src_u8, vis_rec_u8
+        uniq_k, cnt_k = np.unique(pair_key, return_counts=True)
+        de_arr = _ciede2000_for_pairs(uniq_k)
+        de_le5_count += int(np.sum(cnt_k[de_arr <= 5.0]))
+        if np.any(edge_vis_mask):
+            ek, ec = np.unique(pair_key[edge_vis_mask], return_counts=True)
+            pos = np.searchsorted(uniq_k, ek)
+            edge_de_sum += float(np.sum(de_arr[pos] * ec, dtype=np.float64))
+            edge_de_count += int(np.sum(ec))
+        del pair_key, edge_vis_mask, uniq_k, cnt_k, de_arr
+
     if src_e_cnt == 0 and rec_e_cnt == 0:
         boundary_f1 = 1.0
     elif src_e_cnt == 0 or rec_e_cnt == 0:
         boundary_f1 = 0.0
     else:
-        tp_p = int(np.count_nonzero(rec_edge & (cv2.dilate(src_edge.astype(np.uint8), k3) > 0)))
-        tp_r = int(np.count_nonzero(src_edge & (cv2.dilate(rec_edge.astype(np.uint8), k3) > 0)))
         prec = tp_p / rec_e_cnt
         rec_r = tp_r / src_e_cnt
         boundary_f1 = (2.0 * prec * rec_r / (prec + rec_r)) if (prec + rec_r) > 0 else 0.0
 
-    # Fast exact CIEDE2000 over unique (src_rgb, rec_rgb) pixel pairs!
-    vis_src_u8 = source_rgb[visible_mask]
-    vis_rec_u8 = rec_rgb[visible_mask]
-    # Pack 6 bytes into uint64 for ultra-fast deduplication across identical pixels!
-    pair_key = (
-        (vis_src_u8[:, 0].astype(np.uint64) << 40)
-        | (vis_src_u8[:, 1].astype(np.uint64) << 32)
-        | (vis_src_u8[:, 2].astype(np.uint64) << 24)
-        | (vis_rec_u8[:, 0].astype(np.uint64) << 16)
-        | (vis_rec_u8[:, 1].astype(np.uint64) << 8)
-        | vis_rec_u8[:, 2].astype(np.uint64)
-    )
-    uniq_k, inv_k, cnt_k = np.unique(pair_key, return_inverse=True, return_counts=True)
-    u_src = np.stack(
-        [
-            ((uniq_k >> 40) & 0xFF).astype(np.uint8),
-            ((uniq_k >> 32) & 0xFF).astype(np.uint8),
-            ((uniq_k >> 24) & 0xFF).astype(np.uint8),
-        ],
-        axis=1,
-    )
-    u_rec = np.stack(
-        [
-            ((uniq_k >> 16) & 0xFF).astype(np.uint8),
-            ((uniq_k >> 8) & 0xFF).astype(np.uint8),
-            (uniq_k & 0xFF).astype(np.uint8),
-        ],
-        axis=1,
-    )
-    u_src_lab = srgb_to_lab(u_src)
-    u_rec_lab = srgb_to_lab(u_rec)
-    de_uniq = np.zeros(len(uniq_k), dtype=np.float64)
-    same_u = np.all(u_src == u_rec, axis=1)
-    diff_idx = np.flatnonzero(~same_u)
-    if diff_idx.size > 0:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            import colour
-
-            for s in range(0, len(diff_idx), 32768):
-                e = min(len(diff_idx), s + 32768)
-                sub = diff_idx[s:e]
-                de_uniq[sub] = np.asarray(
-                    colour.delta_E(u_src_lab[sub], u_rec_lab[sub], method="CIE 2000"),
-                    dtype=np.float64,
-                )
-
-    acc_de5 = (float(np.sum(cnt_k[de_uniq <= 5.0])) / float(vis_count)) * 100.0
-    if src_e_cnt > 0:
-        edge_vis_mask = src_edge[visible_mask]
-        bnd_de = float(np.mean(de_uniq[inv_k[edge_vis_mask]]))
-    else:
-        bnd_de = 0.0
+    acc_de5 = (float(de_le5_count) / float(vis_count)) * 100.0
+    bnd_de = (edge_de_sum / float(edge_de_count)) if edge_de_count > 0 else 0.0
 
     overlapping = 0
     if plate_masks_u8:
-        active_cnt = np.zeros((h, w), dtype=np.int32)
-        for pm in plate_masks_u8:
-            active_cnt += (pm > 0).astype(np.int32)
-        overlapping = int(np.count_nonzero((active_cnt > 1) & visible_mask))
+        for y0 in range(0, h, strip_h):
+            y1 = min(h, y0 + strip_h)
+            active_cnt = np.zeros((y1 - y0, w), dtype=np.uint8)
+            for pm in plate_masks_u8:
+                active_cnt += (pm[y0:y1] > 0)
+            overlapping += int(np.count_nonzero((active_cnt > 1) & visible_mask[y0:y1]))
 
     return {
         "mae_rgb": round(mae_rgb, 3),

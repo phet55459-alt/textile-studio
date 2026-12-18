@@ -43,7 +43,7 @@ from app.core.enums import (
     ProcessingTaskType,
 )
 from app.core.errors import BadRequestError, ConflictError, NotFoundError
-from app.core.monitoring import report_worker_exception
+from app.core.monitoring import report_worker_exception, trim_process_memory
 from app.db.base import utcnow
 from app.models.processing import Palette, PaletteEntry, ProcessingRun, Revision
 from app.models.workspace import ArtworkAsset, Job
@@ -636,6 +636,7 @@ def execute_analysis_run(
                 error_code="ANALYSIS_EXECUTION_FAILED",
                 error_message="Colour analysis encountered an unexpected error. Please retry.",
             )
+    trim_process_memory()
 
 
 def _mark_run_failed(

@@ -2416,9 +2416,7 @@ def generate_separation_plates_from_file(
     generated_at_iso = datetime.now(UTC).isoformat()
     plates: list[GeneratedPlateArtifact] = []
     comp_layers: list[CompositeMaskLayer] = []
-    plate_masks_for_val: list[NDArray[np.uint8]] | None = (
-        [] if (use_soft_alpha or eval_src_rgb is not None) else None
-    )
+    plate_masks_for_val: list[NDArray[np.uint8]] | None = [] if use_soft_alpha else None
     total_plates = k_cnt
 
     for idx, entry in enumerate(ordered_entries):
