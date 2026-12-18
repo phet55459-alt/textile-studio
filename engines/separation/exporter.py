@@ -1,17 +1,22 @@
 """Pure Export Adapter & archive validator (`SRS FR-EXP-001..012`)."""
 
 import csv
+import gc
 import hashlib
 import io
 import json
+import os
 import re
+import tempfile
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 
 import numpy as np
+import pyvips  # type: ignore[import-untyped]
 from numpy.typing import NDArray
 from PIL import Image
 
@@ -23,6 +28,8 @@ from engines.separation.engine import (
 from engines.separation.psd_exporter import (
     PRINT_PSD_SPOT_SOLIDITY,
     PSD_COLOR_MODE_MULTICHANNEL,
+    PSD_MAX_CLASSIC_BYTES,
+    PSD_MAX_DIMENSION_PX,
     PSD_MIME_TYPE,
     PsdLayerSpec,
     SpotChannelMode,
@@ -39,6 +46,7 @@ from engines.separation.resolution import (
     ResolutionPlanError,
     plan_output_resolution,
     upscale_label_map,
+    upscale_label_map_to_memmap,
     upscale_soft_mask,
 )
 from engines.separation.rotary import (
@@ -46,14 +54,169 @@ from engines.separation.rotary import (
     TiffPolarity,
     apply_trapping,
     encode_1bit_tiff,
+    encode_1bit_tiff_to_file,
     labels_from_plate_masks,
     trap_order,
 )
 
 EXPORT_ENGINE_NAME = "textile_studio_export_orchestrator"
-EXPORT_ENGINE_VERSION = "1.5.0"
+EXPORT_ENGINE_VERSION = "1.6.0"
 TIFF_MIME_TYPE = "image/tiff"
 MAX_TRAP_PX = 16
+_MEMMAP_RESAMPLE_PIXELS = 16_000_000
+_BASE_WORKER_RSS_MB = 480
+
+
+@dataclass(frozen=True)
+class ExportEstimate:
+    """Deterministic pre-enqueue output geometry, RAM, and file-size safety check."""
+
+    output_width: int
+    output_height: int
+    output_dpi_x: float
+    output_dpi_y: float
+    megapixels: float
+    estimated_peak_ram_mb: int
+    estimated_file_bytes: int
+    fits_psd_v1: bool
+    allowed: bool
+    error_code: str | None = None
+    blocking_reason: str | None = None
+    recommendation: str | None = None
+
+
+def estimate_export_requirements(
+    plan: ResolutionPlan,
+    *,
+    plate_count: int,
+    export_format: str,
+    include_psd_layered: bool = False,
+    include_psd_multichannel: bool = False,
+    include_tiff_screens: bool = False,
+    include_png_plates: bool = False,
+    max_output_megapixels: float = DEFAULT_MAX_OUTPUT_MEGAPIXELS,
+    max_output_bytes: int = PSD_MAX_CLASSIC_BYTES,
+    worker_memory_mb: int = 1024,
+    enable_psb: bool = False,
+) -> ExportEstimate:
+    """Estimate output dimensions, peak RSS, and file size before enqueueing an export job."""
+    w = int(plan.output_width)
+    h = int(plan.output_height)
+    px = w * h
+    mp = round(px / 1_000_000.0, 2)
+    k = max(1, int(plate_count))
+
+    wants_psd = bool(
+        export_format in ("psd_layered", "psd_multichannel")
+        or include_psd_layered
+        or include_psd_multichannel
+    )
+    wants_tiff = bool(export_format in ("tiff_plates", "tiff_screens") or include_tiff_screens)
+    wants_png = bool(export_format in ("png_plates", "composite_preview") or include_png_plates)
+
+    fits_psd_v1 = w <= PSD_MAX_DIMENSION_PX and h <= PSD_MAX_DIMENSION_PX
+
+    wants_mc = bool(export_format == "psd_multichannel" or include_psd_multichannel)
+    # Calibrated from isolated 2500x1794 (11-plate) benchmarks with disk-backed memmaps (>16 MP):
+    #   - 77.9 MP psd_layered:      +941 MB peak RSS above idle (+570 MB private commit)
+    #   - 77.9 MP psd_multichannel: +1,510 MB peak RSS above idle (+1,219 MB private commit)
+    #   - 311 MP / 1.25 GP 1-bit TIFF streams via libvips (end RSS 69-133 MB).
+    if px <= _MEMMAP_RESAMPLE_PIXELS:
+        resample_overhead_mb = (px * 6) / 1_048_576.0
+        codec_mb = (px * (4 if wants_psd else 2)) / 1_048_576.0
+    elif wants_mc:
+        resample_overhead_mb = 120.0 + (px * 4.0) / 1_048_576.0
+        codec_mb = 150.0 + (px * 14.0) / 1_048_576.0
+    elif wants_psd:
+        resample_overhead_mb = 100.0 + (px * 3.0) / 1_048_576.0
+        codec_mb = 100.0 + (px * 8.0) / 1_048_576.0
+    else:
+        resample_overhead_mb = 96.0 + (px * 0.6) / 1_048_576.0
+        codec_mb = 120.0 + (px * 0.8) / 1_048_576.0
+
+    # Conservative compressed size estimates (binary textile screens compress heavily).
+    est_bytes = 0
+    if wants_psd:
+        per_channel_bytes = max(65_536, int(px * 0.08))
+        if export_format == "psd_layered" or include_psd_layered:
+            est_bytes += per_channel_bytes * (k + 4)
+        if export_format == "psd_multichannel" or include_psd_multichannel:
+            est_bytes += per_channel_bytes * k
+    if wants_tiff:
+        est_bytes += max(16_384, int(px * 0.015)) * k
+    if wants_png:
+        est_bytes += max(16_384, int(px * 0.02)) * k
+    if est_bytes == 0:
+        est_bytes = max(16_384, int(px * 0.04))
+
+    est_ram_mb = round(_BASE_WORKER_RSS_MB + resample_overhead_mb + codec_mb)
+
+    error_code: str | None = None
+    blocking_reason: str | None = None
+    recommendation: str | None = None
+
+    if wants_psd and not fits_psd_v1 and not enable_psb:
+        error_code = "PSD_DIMENSIONS_EXCEED_LIMIT"
+        blocking_reason = (
+            f"At {plan.target_dpi:.0f} dpi (source {plan.source_dpi_x:.0f} dpi), output would be "
+            f"{w:,} x {h:,} px ({mp:.1f} MP), exceeding Adobe classic PSD (8BPS v1) limit of "
+            f"{PSD_MAX_DIMENSION_PX:,} x {PSD_MAX_DIMENSION_PX:,} px."
+        )
+        recommendation = (
+            "Enter the artwork's real source DPI / physical print size, switch to 1-bit TIFF "
+            "engraving screens (BigTIFF), or choose a lower output DPI (e.g. Original or 300 dpi)."
+        )
+    elif px > max_output_megapixels * 1_000_000:
+        error_code = "EXPORT_OUTPUT_TOO_LARGE"
+        blocking_reason = (
+            f"At {plan.target_dpi:.0f} dpi (source {plan.source_dpi_x:.0f} dpi), output would be "
+            f"{w:,} x {h:,} px ({mp:.1f} MP), above the configured {max_output_megapixels:.0f} MP "
+            "limit."
+        )
+        recommendation = (
+            "Enter the artwork's real source DPI / print size or choose a lower output DPI."
+        )
+    elif wants_psd and est_bytes > min(max_output_bytes, PSD_MAX_CLASSIC_BYTES) and not enable_psb:
+        error_code = "PSD_FILE_TOO_LARGE"
+        blocking_reason = (
+            f"Estimated PSD output ({est_bytes / 1_000_000:.0f} MB) exceeds the safe classic PSD "
+            "file limit."
+        )
+        recommendation = (
+            "Use 1-bit TIFF screens, enter a higher real source DPI, or choose a lower output DPI."
+        )
+    elif est_bytes > max_output_bytes:
+        error_code = "EXPORT_FILE_TOO_LARGE"
+        blocking_reason = (
+            f"Estimated export size ({est_bytes / 1_000_000:.0f} MB) exceeds the configured "
+            f"{max_output_bytes / 1_000_000:.0f} MB limit."
+        )
+        recommendation = "Choose a lower output DPI or enter the artwork's real source DPI."
+    elif worker_memory_mb > 0 and est_ram_mb > int(worker_memory_mb * 0.92):
+        error_code = "EXPORT_MEMORY_BUDGET_EXCEEDED"
+        blocking_reason = (
+            f"At {plan.target_dpi:.0f} dpi ({w:,} x {h:,} px, {mp:.1f} MP), estimated peak RAM "
+            f"(~{est_ram_mb} MB) exceeds the configured worker budget ({worker_memory_mb} MB)."
+        )
+        recommendation = (
+            "Choose Native or a lower DPI, enter the real source DPI / print size, export 1-bit "
+            "TIFF screens, or allocate more RAM to the worker service."
+        )
+
+    return ExportEstimate(
+        output_width=w,
+        output_height=h,
+        output_dpi_x=round(float(plan.output_dpi_x), 2),
+        output_dpi_y=round(float(plan.output_dpi_y), 2),
+        megapixels=mp,
+        estimated_peak_ram_mb=est_ram_mb,
+        estimated_file_bytes=est_bytes,
+        fits_psd_v1=fits_psd_v1,
+        allowed=error_code is None,
+        error_code=error_code,
+        blocking_reason=blocking_reason,
+        recommendation=recommendation,
+    )
 
 SupportedDeliverableKind = Literal[
     "png_plates",
@@ -599,23 +762,39 @@ class TiffScreensExportAdapter:
         req = ctx.request
         w, h = req.canvas_width, req.canvas_height
         files: list[ExportDeliverableFile] = []
-        for idx, plate in enumerate(req.plates):
-            mask_u8 = decode_plate_mask_alpha_png(
-                plate.mask_png_bytes, expected_width=w, expected_height=h
-            )
-            tif = encode_1bit_tiff(
-                mask_u8,
-                dpi_x=req.dpi_x,
-                dpi_y=req.dpi_y,
-                compression=req.tiff_compression,
-                polarity=req.tiff_polarity,
-            )
-            del mask_u8
-            path = f"screens/{idx + 1:02d}_{_slug_name(plate.name)}.tif"
-            files.append(
-                _make_deliverable(path, TIFF_MIME_TYPE, tif, width=w, height=h, kind="tiff_screen")
-            )
-            ctx.plate_stats[idx]["files"].append(path)
+        with tempfile.TemporaryDirectory(prefix="ts_tiff_out_") as tmp_dir:
+            for idx, plate in enumerate(req.plates):
+                mask_u8 = decode_plate_mask_alpha_png(
+                    plate.mask_png_bytes, expected_width=w, expected_height=h
+                )
+                if w * h > _MEMMAP_RESAMPLE_PIXELS:
+                    out_tif = Path(tmp_dir) / f"screen_{idx:02d}.tif"
+                    encode_1bit_tiff_to_file(
+                        mask_u8,
+                        out_tif,
+                        dpi_x=req.dpi_x,
+                        dpi_y=req.dpi_y,
+                        compression=req.tiff_compression,
+                        polarity=req.tiff_polarity,
+                    )
+                    tif = out_tif.read_bytes()
+                    out_tif.unlink(missing_ok=True)
+                else:
+                    tif = encode_1bit_tiff(
+                        mask_u8,
+                        dpi_x=req.dpi_x,
+                        dpi_y=req.dpi_y,
+                        compression=req.tiff_compression,
+                        polarity=req.tiff_polarity,
+                    )
+                del mask_u8
+                path = f"screens/{idx + 1:02d}_{_slug_name(plate.name)}.tif"
+                files.append(
+                    _make_deliverable(
+                        path, TIFF_MIME_TYPE, tif, width=w, height=h, kind="tiff_screen"
+                    )
+                )
+                ctx.plate_stats[idx]["files"].append(path)
         return files
 
 
@@ -657,6 +836,53 @@ def _psd_share(req: RevisionExportRequestData) -> float:
     return 0.85 if (_wants_tiff(req) or req.include_png_plates) else 1.0
 
 
+def _encode_plate_png_from_label_map(
+    up: NDArray[np.int16] | np.memmap[Any, np.dtype[np.int16]],
+    plate_index: int,
+    *,
+    out_w: int,
+    out_h: int,
+    tmp_dir: Path | None,
+) -> tuple[bytes, int]:
+    """Count ink pixels and encode one binary mask PNG without extra full-canvas heap copies."""
+    if out_w * out_h <= _MEMMAP_RESAMPLE_PIXELS:
+        sel = up == plate_index
+        fg_count = int(np.count_nonzero(sel))
+        m = np.where(sel, np.uint8(255), np.uint8(0))
+        del sel
+        png = _encode_mask_png(m)
+        del m
+        return png, fg_count
+
+    fd, raw_name = tempfile.mkstemp(prefix="ts_msk_", suffix=".raw", dir=tmp_dir)
+    os.close(fd)
+    raw_path = Path(raw_name)
+    fg_count = 0
+    strip_h = max(64, min(512, 4_000_000 // max(1, out_w)))
+    try:
+        with raw_path.open("wb") as fh:
+            for y0 in range(0, out_h, strip_h):
+                y1 = min(out_h, y0 + strip_h)
+                sel = up[y0:y1] == plate_index
+                fg_count += int(np.count_nonzero(sel))
+                fh.write(np.where(sel, np.uint8(255), np.uint8(0)).tobytes())
+        prev_cache = pyvips.cache_get_max()
+        pyvips.cache_set_max(0)
+        try:
+            v_img = pyvips.Image.rawload(str(raw_path), out_w, out_h, 1, access="sequential")
+            try:
+                png_bytes = bytes(v_img.write_to_buffer(".png", compression=6))
+            finally:
+                v_img.invalidate()
+                del v_img
+                gc.collect()
+        finally:
+            pyvips.cache_set_max(prev_cache)
+        return png_bytes, fg_count
+    finally:
+        raw_path.unlink(missing_ok=True)
+
+
 def _resample_plates_for_output(
     req: RevisionExportRequestData,
     plates: list[ExportPlateInput],
@@ -665,6 +891,7 @@ def _resample_plates_for_output(
     """
     Re-render every screen at the production resolution in one shared label map, so the
     screens stay mutually exclusive and in register (see `engines.separation.resolution`).
+    Uses disk-backed memmaps above 16 MP so 300/600/1200 dpi exports stay bounded in RAM.
     """
     w, h = req.canvas_width, req.canvas_height
     out_w, out_h = plan.output_width, plan.output_height
@@ -679,26 +906,53 @@ def _resample_plates_for_output(
         guide = req.guide_rgb
         if guide is not None and guide.shape[:2] != (h, w):
             guide = None
-        up = upscale_label_map(
-            labels,
-            out_w,
-            out_h,
-            guide_rgb=guide,
-            ink_rgbs=[(p.rgb_r, p.rgb_g, p.rgb_b) for p in plates],
-        )
-        del labels
-        # Ink pixels per screen, counted one boolean mask at a time so numpy.bincount
-        # never materializes a giant int64 intermediate array over the full output canvas.
-        counts: list[int] = [0] * len(plates)
-        new_bytes = []
-        for i in range(len(plates)):
-            sel = up == i
-            counts[i] = int(np.count_nonzero(sel))
-            m = np.where(sel, np.uint8(255), np.uint8(0))
-            del sel
-            new_bytes.append(_encode_mask_png(m))
-            del m
-        del up
+        use_memmap = (out_w * out_h) > _MEMMAP_RESAMPLE_PIXELS
+        if use_memmap:
+            with tempfile.TemporaryDirectory(prefix="ts_resamp_") as tmp_dir_s:
+                tmp_dir = Path(tmp_dir_s)
+                up_mm, lbl_path = upscale_label_map_to_memmap(
+                    labels,
+                    out_w,
+                    out_h,
+                    guide_rgb=guide,
+                    ink_rgbs=[(p.rgb_r, p.rgb_g, p.rgb_b) for p in plates],
+                    tmp_dir=tmp_dir,
+                )
+                del labels
+                try:
+                    counts: list[int] = [0] * len(plates)
+                    new_bytes: list[bytes] = []
+                    for i in range(len(plates)):
+                        png_bytes, fg_count = _encode_plate_png_from_label_map(
+                            up_mm, i, out_w=out_w, out_h=out_h, tmp_dir=tmp_dir
+                        )
+                        counts[i] = fg_count
+                        new_bytes.append(png_bytes)
+                finally:
+                    mmap_obj = getattr(up_mm, "_mmap", None)
+                    del up_mm
+                    if mmap_obj is not None:
+                        mmap_obj.close()
+                    gc.collect()
+                    lbl_path.unlink(missing_ok=True)
+        else:
+            up = upscale_label_map(
+                labels,
+                out_w,
+                out_h,
+                guide_rgb=guide,
+                ink_rgbs=[(p.rgb_r, p.rgb_g, p.rgb_b) for p in plates],
+            )
+            del labels
+            counts = [0] * len(plates)
+            new_bytes = []
+            for i in range(len(plates)):
+                png_bytes, fg_count = _encode_plate_png_from_label_map(
+                    up, i, out_w=out_w, out_h=out_h, tmp_dir=None
+                )
+                counts[i] = fg_count
+                new_bytes.append(png_bytes)
+            del up
         method = RESAMPLE_METHOD_GUIDED if guide is not None else RESAMPLE_METHOD_SMOOTH
         known_counts: list[int] | None = counts
     else:

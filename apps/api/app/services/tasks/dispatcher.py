@@ -52,6 +52,9 @@ class TaskDispatcher:
         storage: PrivateStorageBackend,
     ) -> None:
         session_factory = sessionmaker(bind=db_bind, autoflush=False, expire_on_commit=False)
+        if settings.task_execution_mode == "worker" and background_tasks is not None:
+            # Dedicated `python -m app.worker` polls the durably committed QUEUED row.
+            return
         if background_tasks is not None:
             limit = settings.max_concurrent_background_tasks
             if limit > 0:

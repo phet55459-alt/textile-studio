@@ -897,7 +897,37 @@ export interface ExportResolutionInputs {
   embedded_dpi_y: number | null;
   assumed_source_dpi: number;
   max_output_megapixels: number;
+  max_output_bytes?: number;
+  worker_memory_mb?: number;
+  psd_max_dimension_px?: number;
+  export_enable_psb?: boolean;
   default_output_dpi: number;
+}
+
+export interface ExportSizeEstimate {
+  output_dpi: number | null;
+  native_resolution: boolean;
+  source_dpi_override: number | null;
+  output_width: number;
+  output_height: number;
+  output_dpi_x: number;
+  output_dpi_y: number;
+  megapixels: number;
+  estimated_peak_ram_mb: number;
+  estimated_file_bytes: number;
+  fits_psd_v1: boolean;
+  allowed: boolean;
+  error_code: string | null;
+  blocking_reason: string | null;
+  recommendation: string | null;
+}
+
+export interface ExportSizePreview {
+  revision_id: string;
+  plate_count: number;
+  export_format: ExportFormat;
+  source_dpi_override: number | null;
+  estimates: ExportSizeEstimate[];
 }
 
 export interface CreateExportPayload {

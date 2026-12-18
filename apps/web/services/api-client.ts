@@ -13,6 +13,7 @@ import type {
   EditHistoryState,
   ExportDownloadLinkItem,
   ExportRecordItem,
+  ExportSizePreview,
   HealthResponse,
   InvitationCreateResponse,
   InvitationPreview,
@@ -1605,6 +1606,35 @@ export async function getJobExportState(
 ): Promise<JobExportState> {
   return requestJson<JobExportState>(
     `/api/v1/organizations/${organizationId}/jobs/${jobId}/exports`
+  );
+}
+
+export async function getExportSizePreview(
+  organizationId: string,
+  jobId: string,
+  params: {
+    revision_id: string;
+    export_format: string;
+    source_dpi_override?: number | null;
+    include_psd_layered?: boolean;
+    include_psd_multichannel?: boolean;
+    include_tiff_screens?: boolean;
+    include_png_plates?: boolean;
+  }
+): Promise<ExportSizePreview> {
+  const sp = new URLSearchParams({
+    revision_id: params.revision_id,
+    export_format: params.export_format,
+  });
+  if (params.source_dpi_override != null) {
+    sp.set("source_dpi_override", String(params.source_dpi_override));
+  }
+  if (params.include_psd_layered) sp.set("include_psd_layered", "true");
+  if (params.include_psd_multichannel) sp.set("include_psd_multichannel", "true");
+  if (params.include_tiff_screens) sp.set("include_tiff_screens", "true");
+  if (params.include_png_plates) sp.set("include_png_plates", "true");
+  return requestJson<ExportSizePreview>(
+    `/api/v1/organizations/${organizationId}/jobs/${jobId}/exports/size-preview?${sp.toString()}`
   );
 }
 

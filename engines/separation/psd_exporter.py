@@ -8,13 +8,16 @@ Supports two strictly separated export modes (`FR-EXP-012` / `TAD §10.4` / `TS-
 
 from __future__ import annotations
 
+import gc
 import io
+import os
 import struct
 import tempfile
 import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import IO, Literal
+from pathlib import Path
+from typing import IO, Any, Literal
 from xml.sax.saxutils import escape as _xml_escape
 
 import cv2
@@ -41,7 +44,9 @@ PSD_RESOURCE_ALPHA_IDENTIFIERS = 0x041D
 PSD_RESOURCE_DISPLAY_INFO = 0x0435
 PSD_ALPHA_KIND_SPOT = 2
 PSD_MAX_DIMENSION_PX = 30_000
+PSD_MAX_CLASSIC_BYTES = 2_000_000_000
 PSD_MIME_TYPE = "image/vnd.adobe.photoshop"
+_MEMMAP_PIXEL_THRESHOLD = 16_000_000
 
 SpotChannelMode = Literal["multichannel", "rgb_plus_spot"]
 
@@ -424,6 +429,54 @@ def _validate_psd_canvas(
 
 _SPOOL_MAX_BYTES = 8 * 1024 * 1024
 _STREAM_COPY_BYTES = 1024 * 1024
+
+
+def _alloc_work_array(
+    shape: tuple[int, ...],
+    dtype: np.dtype[Any] | type[Any],
+    *,
+    fill_value: float,
+    tmp_dir: str | Path,
+    use_memmap: bool,
+    tag: str,
+) -> np.ndarray:
+    """Allocate a working array on heap when small or as a disk-backed memmap when >16 MP."""
+    if not use_memmap:
+        if fill_value == 0:
+            return np.zeros(shape, dtype=dtype)
+        return np.full(shape, fill_value, dtype=dtype)
+    path = Path(tmp_dir) / f"{tag}.bin"
+    mm = np.memmap(path, dtype=dtype, mode="w+", shape=shape)
+    if fill_value == 0:
+        # Fresh memmap files are zero-initialized by the OS; explicit chunked zero keeps parity.
+        mm.flush()
+    else:
+        rows = max(64, min(512, 4_000_000 // max(1, int(shape[1]) if len(shape) > 1 else 1)))
+        for y0 in range(0, int(shape[0]), rows):
+            y1 = min(int(shape[0]), y0 + rows)
+            mm[y0:y1] = fill_value
+        mm.flush()
+    return mm
+
+
+def _close_work_array(arr: np.ndarray | None) -> None:
+    if arr is None:
+        return
+    mm = getattr(arr, "_mmap", None)
+    if mm is not None and not getattr(mm, "closed", False):
+        mm.close()
+
+
+def _check_classic_psd_size(total_bytes: int) -> None:
+    if total_bytes > PSD_MAX_CLASSIC_BYTES:
+        raise SeparationEngineError(
+            code="PSD_FILE_TOO_LARGE",
+            message=(
+                f"Estimated PSD output ({total_bytes / 1_000_000_000:.2f} GB) exceeds Adobe "
+                "classic PSD (8BPS v1) 2 GB safety limit. Enter the artwork's real source DPI, "
+                "use 1-bit engraving TIFF screens, or choose a lower output DPI."
+            ),
+        )
 
 
 def _copy_file_span(src: IO[bytes], dst: IO[bytes], offset: int, length: int) -> None:
@@ -1270,8 +1323,33 @@ def _soft_plate_partition(
     return labels
 
 
-def build_print_ready_psd(
+def build_layered_rgb_psd_to_file(
     *,
+    output_path: Path,
+    canvas_width: int,
+    canvas_height: int,
+    plates: Sequence[PsdLayerSpec],
+    dpi_x: float | None = None,
+    dpi_y: float | None = None,
+    include_background_reference: bool = False,
+) -> Path:
+    """Stream `build_layered_rgb_psd` output straight to `output_path` on disk."""
+    data = build_layered_rgb_psd(
+        canvas_width=canvas_width,
+        canvas_height=canvas_height,
+        plates=plates,
+        dpi_x=dpi_x,
+        dpi_y=dpi_y,
+        include_background_reference=include_background_reference,
+    )
+    _check_classic_psd_size(len(data))
+    output_path.write_bytes(data)
+    return output_path
+
+
+def build_print_ready_psd_to_file(
+    *,
+    output_path: Path,
     canvas_width: int,
     canvas_height: int,
     plates: Sequence[PsdLayerSpec],
@@ -1281,27 +1359,12 @@ def build_print_ready_psd(
     spot_solidity: int = PRINT_PSD_SPOT_SOLIDITY,
     soft_layer_edges: bool = True,
     progress: Callable[[float], None] | None = None,
-) -> bytes:
+) -> Path:
     """
-    One Photoshop file that is ready for print: layers to look at and spot channels to output.
+    Disk-backed streaming variant of `build_print_ready_psd` for 300/600/1200 dpi outputs.
 
-    - RGB document (ColorMode=3) carrying the production resolution (ResolutionInfo).
-    - One pixel-registered layer per ink, named ``"N. Name (#HEX)"`` and filled with the ink
-      colour. Neighbouring layers meet with no seams, halos or white fringes; they only
-      overlap where trapping was asked for, with the darker ink on top. Layer positions
-      are locked to protect registration.
-    - `soft_layer_edges` (default): layer edges are anti-aliased along a smoothed outline so
-      curves look smooth when zoomed in, like the original artwork, while each layer at
-      50 % opacity threshold (alpha >= 128) is still exactly its screen. Off: hard edges
-      (alpha 0 or 255), every layer pixel-identical to its screen.
-    - A locked white "Paper" layer at the bottom, so the composite is opaque.
-    - One named Spot Channel per ink (ink colour, solidity, ``0 = 100% ink``) holding
-      exactly the screen that will be engraved, in screen order. Spot channels are always
-      hard: they are what gets engraved.
-
-    Soft (anti-aliased) plates are resolved to one screen per pixel first, because a
-    rotary screen either carries ink at a pixel or it does not. `progress` (optional) is
-    called with the share of the work done, from 0 to 1, as the layers are built.
+    Uses temporary disk memmaps when the canvas exceeds 16 MP and writes the finished PSD
+    directly into `output_path` without holding the whole file in Python RAM.
     """
     _validate_psd_canvas(canvas_width, canvas_height, plates)
     ordered = sorted(plates, key=lambda p: p.sort_order)
@@ -1317,189 +1380,244 @@ def build_print_ready_psd(
     stack = list(layer_stack_top_to_bottom) if layer_stack_top_to_bottom is not None else []
     if sorted(stack) != list(range(n)):
         stack = list(range(n))
-    # rank: higher = nearer the top of the Layers panel.
     rank = {plate_idx: n - pos for pos, plate_idx in enumerate(stack)}
-
     rgbs = [(int(p.rgb_r), int(p.rgb_g), int(p.rgb_b)) for p in ordered]
     names = [_format_layer_display_name(i, p.name, p.colour_hex) for i, p in enumerate(ordered)]
+    use_memmap = (canvas_width * canvas_height) > _MEMMAP_PIXEL_THRESHOLD
 
-    def _render(get_mask: Callable[[int], np.ndarray]) -> bytes:
-        comp: np.ndarray | None = (
-            None
-            if soft_layer_edges
-            else np.full((canvas_height, canvas_width, 3), 255, dtype=np.uint8)
-        )
-        comp_rank = (
-            None if soft_layer_edges else np.zeros((canvas_height, canvas_width), dtype=np.int16)
-        )
-        # Rank of the top-most screen at each pixel, hidden plates included (0 = paper).
-        owner_rank = (
-            np.zeros((canvas_height, canvas_width), dtype=np.int16) if soft_layer_edges else None
-        )
-        has_overlap = False
-        spot_lengths: list[int] = []
-        layer_spans: dict[int, tuple[bytes, int, int]] = {}
-        # Two passes over the screens when edges are soft (spot rows first, then layers).
-        steps = (2 * n if owner_rank is not None else n) or 1
-        done = 0
+    def _render_to_file(get_mask: Callable[[int], np.ndarray]) -> Path:
+        with tempfile.TemporaryDirectory(prefix="ts_psd_") as tmp_dir:
+            work_memmaps: list[np.ndarray] = []
 
-        def _tick() -> None:
-            nonlocal done
-            done += 1
-            if progress is not None:
-                progress(min(1.0, done / steps))
-
-        with (
-            tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as spot_tmp,
-            tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as layer_blobs_tmp,
-            tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as comp_tmp,
-        ):
-
-            def _write_layer_span(rec_bytes: bytes, blobs: list[bytes]) -> tuple[bytes, int, int]:
-                offset = layer_blobs_tmp.tell()
-                total_len = 0
-                for blob in blobs:
-                    layer_blobs_tmp.write(blob)
-                    total_len += len(blob)
-                blobs.clear()
-                return rec_bytes, offset, total_len
-
-            for idx, plate in enumerate(ordered):
-                mask = get_mask(idx)
-                if owner_rank is not None:
-                    if not has_overlap and bool(np.any((owner_rank > 0) & mask)):
-                        has_overlap = True
-                    np.maximum(owner_rank, np.int16(rank[idx]), out=owner_rank, where=mask)
-                spot_u8 = np.where(mask, np.uint8(0), np.uint8(255))
-                if owner_rank is not None:
-                    del mask
-                _encode_packbits_plane_to_stream(spot_u8, spot_lengths, spot_tmp)
-                del spot_u8
-                if owner_rank is not None:
-                    _tick()
-                    continue
-                if plate.is_visible and comp is not None and comp_rank is not None:
-                    top_here = mask & (comp_rank < rank[idx])
-                    comp[top_here] = rgbs[idx]
-                    comp_rank[top_here] = rank[idx]
-                    del top_here
-                rec_bytes, blobs = _print_layer_record(
-                    name=names[idx],
-                    rgb=rgbs[idx],
-                    is_visible=bool(plate.is_visible),
-                    mask=mask,
-                    layer_id=idx + 2,
-                    canvas_width=canvas_width,
-                    canvas_height=canvas_height,
-                    lock_flags=_LSPF_LOCK_POSITION,
+            def _alloc(
+                shape: tuple[int, ...],
+                dtype: np.dtype[Any] | type[Any],
+                *,
+                fill_value: float,
+                tag: str,
+            ) -> np.ndarray:
+                arr = _alloc_work_array(
+                    shape,
+                    dtype,
+                    fill_value=fill_value,
+                    tmp_dir=tmp_dir,
+                    use_memmap=use_memmap,
+                    tag=tag,
                 )
-                layer_spans[idx] = _write_layer_span(rec_bytes, blobs)
-                del mask, rec_bytes, blobs
-                _tick()
+                work_memmaps.append(arr)
+                return arr
 
-            if owner_rank is not None:
-                comp = np.full((canvas_height, canvas_width, 3), 255, dtype=np.uint8)
-                rank_rgb = np.full((n + 1, 3), 255, dtype=np.uint8)
-                for idx in range(n):
-                    rank_rgb[rank[idx]] = rgbs[idx]
-                # Bottom to top, so the composite is painted exactly as Photoshop stacks layers.
-                for idx in reversed(stack):
-                    mask = (
-                        get_mask(idx)
-                        if has_overlap
-                        else (owner_rank == np.int16(rank[idx]))
+            try:
+                comp: np.ndarray | None = (
+                    None
+                    if soft_layer_edges
+                    else _alloc(
+                        (canvas_height, canvas_width, 3), np.uint8, fill_value=255, tag="comp_rgb"
                     )
-                    alpha, tints = _soft_layer_alpha(
-                        mask, rank=rank[idx], owner_rank=owner_rank, rank_rgb=rank_rgb
+                )
+                comp_rank = (
+                    None
+                    if soft_layer_edges
+                    else _alloc(
+                        (canvas_height, canvas_width), np.int16, fill_value=0, tag="comp_rank"
                     )
-                    del mask
-                    if ordered[idx].is_visible:
-                        _composite_soft_layer(comp, alpha, rgbs[idx], tints)
-                    rec_bytes, blobs = _print_layer_record(
-                        name=names[idx],
-                        rgb=rgbs[idx],
-                        is_visible=bool(ordered[idx].is_visible),
+                )
+                owner_rank = (
+                    _alloc(
+                        (canvas_height, canvas_width), np.int16, fill_value=0, tag="owner_rank"
+                    )
+                    if soft_layer_edges
+                    else None
+                )
+                has_overlap = False
+                spot_lengths: list[int] = []
+                layer_spans: dict[int, tuple[bytes, int, int]] = {}
+                steps = (2 * n if owner_rank is not None else n) or 1
+                done = 0
+
+                def _tick() -> None:
+                    nonlocal done
+                    done += 1
+                    if progress is not None:
+                        progress(min(1.0, done / steps))
+
+                with (
+                    tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES, dir=tmp_dir) as spot_tmp,
+                    tempfile.SpooledTemporaryFile(
+                        max_size=_SPOOL_MAX_BYTES, dir=tmp_dir
+                    ) as layer_blobs_tmp,
+                    tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES, dir=tmp_dir) as comp_tmp,
+                ):
+
+                    def _write_layer_span(
+                        rec_bytes: bytes, blobs: list[bytes]
+                    ) -> tuple[bytes, int, int]:
+                        offset = layer_blobs_tmp.tell()
+                        total_len = 0
+                        for blob in blobs:
+                            layer_blobs_tmp.write(blob)
+                            total_len += len(blob)
+                        blobs.clear()
+                        return rec_bytes, offset, total_len
+
+                    for idx, plate in enumerate(ordered):
+                        mask = get_mask(idx)
+                        if owner_rank is not None:
+                            if not has_overlap and bool(np.any((owner_rank > 0) & mask)):
+                                has_overlap = True
+                            np.maximum(owner_rank, np.int16(rank[idx]), out=owner_rank, where=mask)
+                        spot_u8 = np.where(mask, np.uint8(0), np.uint8(255))
+                        if owner_rank is not None:
+                            del mask
+                        _encode_packbits_plane_to_stream(spot_u8, spot_lengths, spot_tmp)
+                        del spot_u8
+                        if owner_rank is not None:
+                            _tick()
+                            continue
+                        if plate.is_visible and comp is not None and comp_rank is not None:
+                            top_here = mask & (comp_rank < rank[idx])
+                            comp[top_here] = rgbs[idx]
+                            comp_rank[top_here] = rank[idx]
+                            del top_here
+                        rec_bytes, blobs = _print_layer_record(
+                            name=names[idx],
+                            rgb=rgbs[idx],
+                            is_visible=bool(plate.is_visible),
+                            mask=mask,
+                            layer_id=idx + 2,
+                            canvas_width=canvas_width,
+                            canvas_height=canvas_height,
+                            lock_flags=_LSPF_LOCK_POSITION,
+                        )
+                        layer_spans[idx] = _write_layer_span(rec_bytes, blobs)
+                        del mask, rec_bytes, blobs
+                        _tick()
+
+                    if owner_rank is not None:
+                        comp = _alloc(
+                            (canvas_height, canvas_width, 3),
+                            np.uint8,
+                            fill_value=255,
+                            tag="comp_soft",
+                        )
+                        rank_rgb = np.full((n + 1, 3), 255, dtype=np.uint8)
+                        for idx in range(n):
+                            rank_rgb[rank[idx]] = rgbs[idx]
+                        for idx in reversed(stack):
+                            mask = (
+                                get_mask(idx)
+                                if has_overlap
+                                else (owner_rank == np.int16(rank[idx]))
+                            )
+                            alpha, tints = _soft_layer_alpha(
+                                mask, rank=rank[idx], owner_rank=owner_rank, rank_rgb=rank_rgb
+                            )
+                            del mask
+                            if ordered[idx].is_visible:
+                                _composite_soft_layer(comp, alpha, rgbs[idx], tints)
+                            rec_bytes, blobs = _print_layer_record(
+                                name=names[idx],
+                                rgb=rgbs[idx],
+                                is_visible=bool(ordered[idx].is_visible),
+                                mask=None,
+                                layer_id=idx + 2,
+                                canvas_width=canvas_width,
+                                canvas_height=canvas_height,
+                                lock_flags=_LSPF_LOCK_POSITION,
+                                alpha=alpha,
+                                tints=tints,
+                            )
+                            layer_spans[idx] = _write_layer_span(rec_bytes, blobs)
+                            del alpha, tints, rec_bytes, blobs
+                            _tick()
+                        del owner_rank
+
+                    assert comp is not None
+                    paper_rec, paper_blobs = _print_layer_record(
+                        name=PRINT_PSD_PAPER_LAYER_NAME,
+                        rgb=(255, 255, 255),
+                        is_visible=True,
                         mask=None,
-                        layer_id=idx + 2,
+                        layer_id=1,
                         canvas_width=canvas_width,
                         canvas_height=canvas_height,
-                        lock_flags=_LSPF_LOCK_POSITION,
-                        alpha=alpha,
-                        tints=tints,
+                        solid=True,
+                        lock_flags=_LSPF_LOCK_ALL,
                     )
-                    layer_spans[idx] = _write_layer_span(rec_bytes, blobs)
-                    del alpha, tints, rec_bytes, blobs
-                    _tick()
-                del owner_rank
+                    paper_span = _write_layer_span(paper_rec, paper_blobs)
+                    del paper_rec, paper_blobs
 
-            assert comp is not None
-            paper_rec, paper_blobs = _print_layer_record(
-                name=PRINT_PSD_PAPER_LAYER_NAME,
-                rgb=(255, 255, 255),
-                is_visible=True,
-                mask=None,
-                layer_id=1,
-                canvas_width=canvas_width,
-                canvas_height=canvas_height,
-                solid=True,
-                lock_flags=_LSPF_LOCK_ALL,
-            )
-            paper_span = _write_layer_span(paper_rec, paper_blobs)
-            del paper_rec, paper_blobs
+                    comp_lengths: list[int] = []
+                    for ch in range(3):
+                        _encode_packbits_plane_to_stream(comp[:, :, ch], comp_lengths, comp_tmp)
+                    del comp, comp_rank
 
-            comp_lengths: list[int] = []
-            for ch in range(3):
-                _encode_packbits_plane_to_stream(comp[:, :, ch], comp_lengths, comp_tmp)
-            del comp, comp_rank
-
-            sequence_spans = [paper_span] + [layer_spans[i] for i in reversed(stack)]
-            layer_spans.clear()
-            layer_info_len = 2 + sum(
-                len(rec_bytes) + blobs_len for rec_bytes, _, blobs_len in sequence_spans
-            )
-            layer_info_pad = layer_info_len % 2
-            lm_len = 4 + layer_info_len + layer_info_pad + 4
-            comp_bytes_len = comp_tmp.tell()
-            spot_bytes_len = spot_tmp.tell()
-            spot_res = _build_spot_channel_resources(ordered, spot_solidity=spot_solidity)
-            all_lengths = comp_lengths + spot_lengths
-            comp_lengths.clear()
-            spot_lengths.clear()
-
-            with tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES) as out_tmp:
-                out_tmp.write(
-                    struct.pack(
-                        ">4sH6sHIIHH",
-                        PSD_SIGNATURE,
-                        PSD_VERSION,
-                        b"\x00" * 6,
-                        3 + n,
-                        canvas_height,
-                        canvas_width,
-                        8,
-                        PSD_COLOR_MODE_RGB,
+                    sequence_spans = [paper_span] + [layer_spans[i] for i in reversed(stack)]
+                    layer_spans.clear()
+                    layer_info_len = 2 + sum(
+                        len(rec_bytes) + blobs_len for rec_bytes, _, blobs_len in sequence_spans
                     )
-                )
-                out_tmp.write(struct.pack(">I", 0))
-                out_tmp.write(_build_image_resources(dpi_x, dpi_y, extra_blocks=spot_res))
-                out_tmp.write(struct.pack(">I", lm_len))
-                out_tmp.write(struct.pack(">I", layer_info_len))
-                out_tmp.write(struct.pack(">h", len(sequence_spans)))
-                for rec_bytes, _, _ in sequence_spans:
-                    out_tmp.write(rec_bytes)
-                for _, blob_off, blob_len in sequence_spans:
-                    _copy_file_span(layer_blobs_tmp, out_tmp, blob_off, blob_len)
-                sequence_spans.clear()
-                if layer_info_pad:
-                    out_tmp.write(b"\x00")
-                out_tmp.write(struct.pack(">I", 0))
-                out_tmp.write(struct.pack(">H", 1))
-                out_tmp.write(struct.pack(f">{len(all_lengths)}H", *all_lengths))
-                all_lengths.clear()
-                _copy_file_span(comp_tmp, out_tmp, 0, comp_bytes_len)
-                _copy_file_span(spot_tmp, out_tmp, 0, spot_bytes_len)
-                out_tmp.seek(0)
-                return out_tmp.read()
+                    layer_info_pad = layer_info_len % 2
+                    lm_len = 4 + layer_info_len + layer_info_pad + 4
+                    comp_bytes_len = comp_tmp.tell()
+                    spot_bytes_len = spot_tmp.tell()
+                    spot_res = _build_spot_channel_resources(ordered, spot_solidity=spot_solidity)
+                    res_bytes = _build_image_resources(dpi_x, dpi_y, extra_blocks=spot_res)
+                    all_lengths = comp_lengths + spot_lengths
+                    comp_lengths.clear()
+                    spot_lengths.clear()
+
+                    est_total = (
+                        26
+                        + 4
+                        + len(res_bytes)
+                        + 4
+                        + lm_len
+                        + 2
+                        + 2 * len(all_lengths)
+                        + comp_bytes_len
+                        + spot_bytes_len
+                    )
+                    _check_classic_psd_size(est_total)
+
+                    with output_path.open("wb") as out_fh:
+                        out_fh.write(
+                            struct.pack(
+                                ">4sH6sHIIHH",
+                                PSD_SIGNATURE,
+                                PSD_VERSION,
+                                b"\x00" * 6,
+                                3 + n,
+                                canvas_height,
+                                canvas_width,
+                                8,
+                                PSD_COLOR_MODE_RGB,
+                            )
+                        )
+                        out_fh.write(struct.pack(">I", 0))
+                        out_fh.write(res_bytes)
+                        out_fh.write(struct.pack(">I", lm_len))
+                        out_fh.write(struct.pack(">I", layer_info_len))
+                        out_fh.write(struct.pack(">h", len(sequence_spans)))
+                        for rec_bytes, _, _ in sequence_spans:
+                            out_fh.write(rec_bytes)
+                        for _, blob_off, blob_len in sequence_spans:
+                            _copy_file_span(layer_blobs_tmp, out_fh, blob_off, blob_len)
+                        sequence_spans.clear()
+                        if layer_info_pad:
+                            out_fh.write(b"\x00")
+                        out_fh.write(struct.pack(">I", 0))
+                        out_fh.write(struct.pack(">H", 1))
+                        out_fh.write(struct.pack(f">{len(all_lengths)}H", *all_lengths))
+                        all_lengths.clear()
+                        _copy_file_span(comp_tmp, out_fh, 0, comp_bytes_len)
+                        _copy_file_span(spot_tmp, out_fh, 0, spot_bytes_len)
+            finally:
+                for arr in work_memmaps:
+                    _close_work_array(arr)
+                work_memmaps.clear()
+                gc.collect()
+        return output_path
 
     def _binary_mask(idx: int) -> np.ndarray:
         m = decode_plate_mask_alpha_png(
@@ -1512,10 +1630,48 @@ def build_print_ready_psd(
         return m > 0
 
     try:
-        return _render(_binary_mask)
+        return _render_to_file(_binary_mask)
     except _SoftMaskFoundError:
         labels = _soft_plate_partition(ordered, canvas_width, canvas_height)
-        return _render(lambda idx: labels == idx)
+        return _render_to_file(lambda idx: labels == idx)
+
+
+def build_print_ready_psd(
+    *,
+    canvas_width: int,
+    canvas_height: int,
+    plates: Sequence[PsdLayerSpec],
+    dpi_x: float | None = None,
+    dpi_y: float | None = None,
+    layer_stack_top_to_bottom: Sequence[int] | None = None,
+    spot_solidity: int = PRINT_PSD_SPOT_SOLIDITY,
+    soft_layer_edges: bool = True,
+    progress: Callable[[float], None] | None = None,
+) -> bytes:
+    """
+    One Photoshop file that is ready for print: layers to look at and spot channels to output.
+
+    Backward-compatible bytes wrapper over `build_print_ready_psd_to_file`.
+    """
+    fd, raw_path = tempfile.mkstemp(prefix="ts_print_psd_", suffix=".psd")
+    os.close(fd)
+    tmp_path = Path(raw_path)
+    try:
+        build_print_ready_psd_to_file(
+            output_path=tmp_path,
+            canvas_width=canvas_width,
+            canvas_height=canvas_height,
+            plates=plates,
+            dpi_x=dpi_x,
+            dpi_y=dpi_y,
+            layer_stack_top_to_bottom=layer_stack_top_to_bottom,
+            spot_solidity=spot_solidity,
+            soft_layer_edges=soft_layer_edges,
+            progress=progress,
+        )
+        return tmp_path.read_bytes()
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _build_spot_channel_resources(
@@ -1573,8 +1729,9 @@ def _all_plates_binary(
     return True
 
 
-def build_multichannel_spot_psd(
+def build_multichannel_spot_psd_to_file(
     *,
+    output_path: Path,
     canvas_width: int,
     canvas_height: int,
     plates: Sequence[PsdLayerSpec],
@@ -1582,14 +1739,12 @@ def build_multichannel_spot_psd(
     dpi_y: float | None = None,
     spot_solidity: int = 85,
     spot_channel_mode: SpotChannelMode = "multichannel",
-) -> bytes:
+) -> Path:
     """
-    Serialize aligned separation masks into an 8-bit Spot-Channel PSD (`8BPS`) binary.
+    Disk-streamed variant of `build_multichannel_spot_psd` for 300/600/1200 dpi exports.
 
-    Defaults to `ColorMode=7` (Multichannel) so every separated production ink appears
-    directly as its own named Spot Ink Channel in Photoshop's Channels panel without
-    generic Red/Green/Blue composite channels. Also supports `rgb_plus_spot` (`ColorMode=3`).
-    Spot ink density uses Photoshop print polarity: `0 = 100% ink`, `255 = 0% ink`.
+    Streams PackBits-compressed spot channels directly to disk instead of holding all planes
+    and encoded scanlines in Python RAM simultaneously.
     """
     _validate_psd_canvas(canvas_width, canvas_height, plates)
     if spot_channel_mode not in ("multichannel", "rgb_plus_spot"):
@@ -1615,96 +1770,174 @@ def build_multichannel_spot_psd(
             ),
         )
 
+    use_memmap = (canvas_width * canvas_height) > _MEMMAP_PIXEL_THRESHOLD
     row_lengths: list[int] = []
-    encoded_rows: list[bytes] = []
+    with (
+        tempfile.TemporaryDirectory(prefix="ts_mcpsd_") as tmp_dir,
+        tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_BYTES, dir=tmp_dir) as planes_tmp,
+    ):
+        work_memmaps: list[np.ndarray] = []
 
-    if spot_channel_mode == "rgb_plus_spot":
-        comp_rgba = np.full((canvas_height, canvas_width, 4), 255, dtype=np.uint8)
-        comp_f: np.ndarray | None = None
-        comp_a_f: np.ndarray | None = None
-        for idx in range(len(ordered) - 1, -1, -1):
-            plate = ordered[idx]
-            if not plate.is_visible:
-                continue
-            mask_u8 = decode_plate_mask_alpha_png(
-                plate.mask_png_bytes,
-                expected_width=canvas_width,
-                expected_height=canvas_height,
+        def _alloc(
+            shape: tuple[int, ...],
+            dtype: np.dtype[Any] | type[Any],
+            *,
+            fill_value: float,
+            tag: str,
+        ) -> np.ndarray:
+            arr = _alloc_work_array(
+                shape,
+                dtype,
+                fill_value=fill_value,
+                tmp_dir=tmp_dir,
+                use_memmap=use_memmap,
+                tag=tag,
             )
-            comp_f, comp_a_f = _composite_plate_alpha_over(
-                comp_rgba, comp_f, comp_a_f, mask_u8, plate
-            )
-            del mask_u8
-        if comp_f is not None:
-            comp_rgba[:, :, :3] = np.clip(np.rint(comp_f), 0, 255).astype(np.uint8)
-            del comp_f, comp_a_f
-        for ch_idx in range(3):
-            _encode_packbits_plane_rows(comp_rgba[:, :, ch_idx], row_lengths, encoded_rows)
-        del comp_rgba
+            work_memmaps.append(arr)
+            return arr
 
-    # A set of binary screens is exported exactly as engraved, so intentional overlap
-    # (trapping) survives into the spot channels. As soon as any plate is soft, every plate is
-    # knocked out under the plates above it so the channels never double-ink.
-    exact_screens = _all_plates_binary(ordered, canvas_width, canvas_height)
-    remain: np.ndarray | None = None
-    has_occlusion = False
-    for plate in ordered:
-        mask_u8 = decode_plate_mask_alpha_png(
-            plate.mask_png_bytes,
-            expected_width=canvas_width,
-            expected_height=canvas_height,
+        try:
+            if spot_channel_mode == "rgb_plus_spot":
+                comp_rgba = _alloc(
+                    (canvas_height, canvas_width, 4),
+                    np.uint8,
+                    fill_value=255,
+                    tag="mc_comp",
+                )
+                comp_f: np.ndarray | None = None
+                comp_a_f: np.ndarray | None = None
+                for idx in range(len(ordered) - 1, -1, -1):
+                    plate = ordered[idx]
+                    if not plate.is_visible:
+                        continue
+                    mask_u8 = decode_plate_mask_alpha_png(
+                        plate.mask_png_bytes,
+                        expected_width=canvas_width,
+                        expected_height=canvas_height,
+                    )
+                    comp_f, comp_a_f = _composite_plate_alpha_over(
+                        comp_rgba, comp_f, comp_a_f, mask_u8, plate
+                    )
+                    del mask_u8
+                if comp_f is not None:
+                    comp_rgba[:, :, :3] = np.clip(np.rint(comp_f), 0, 255).astype(np.uint8)
+                    del comp_f, comp_a_f
+                for ch_idx in range(3):
+                    _encode_packbits_plane_to_stream(
+                        comp_rgba[:, :, ch_idx], row_lengths, planes_tmp
+                    )
+                del comp_rgba
+
+            exact_screens = _all_plates_binary(ordered, canvas_width, canvas_height)
+            remain: np.ndarray | None = None
+            has_occlusion = False
+            for plate in ordered:
+                mask_u8 = decode_plate_mask_alpha_png(
+                    plate.mask_png_bytes,
+                    expected_width=canvas_width,
+                    expected_height=canvas_height,
+                )
+                if not exact_screens and has_occlusion and remain is not None:
+                    mask_f = mask_u8.astype(np.float32) / np.float32(255.0)
+                    eff_u8 = np.clip(
+                        np.rint(mask_f * remain * np.float32(255.0)), 0, 255
+                    ).astype(np.uint8)
+                else:
+                    mask_f = None
+                    eff_u8 = mask_u8
+                ink_density = (255 - eff_u8).astype(np.uint8)
+                if plate.is_visible and np.any(mask_u8 > 0):
+                    if remain is None:
+                        remain = _alloc(
+                            (canvas_height, canvas_width),
+                            np.float32,
+                            fill_value=1.0,
+                            tag="mc_remain",
+                        )
+                    cur_f = (
+                        mask_f
+                        if mask_f is not None
+                        else (mask_u8.astype(np.float32) / np.float32(255.0))
+                    )
+                    remain *= np.float32(1.0) - cur_f
+                    has_occlusion = True
+                del mask_u8, eff_u8, mask_f
+                _encode_packbits_plane_to_stream(ink_density, row_lengths, planes_tmp)
+                del ink_density
+            del remain
+
+            planes_len = planes_tmp.tell()
+            color_mode = (
+                PSD_COLOR_MODE_MULTICHANNEL
+                if spot_channel_mode == "multichannel"
+                else PSD_COLOR_MODE_RGB
+            )
+            extra_resources = _build_spot_channel_resources(ordered, spot_solidity=spot_solidity)
+            res_bytes = _build_image_resources(dpi_x, dpi_y, extra_blocks=extra_resources)
+            est_total = 26 + 4 + len(res_bytes) + 4 + 2 + 2 * len(row_lengths) + planes_len
+            _check_classic_psd_size(est_total)
+
+            with output_path.open("wb") as out_fh:
+                out_fh.write(
+                    struct.pack(
+                        ">4sH6sHIIHH",
+                        PSD_SIGNATURE,
+                        PSD_VERSION,
+                        b"\x00" * 6,
+                        total_channels,
+                        canvas_height,
+                        canvas_width,
+                        8,
+                        color_mode,
+                    )
+                )
+                out_fh.write(struct.pack(">I", 0))
+                out_fh.write(res_bytes)
+                out_fh.write(struct.pack(">I", 0))
+                out_fh.write(struct.pack(">H", 1))
+                out_fh.write(struct.pack(f">{len(row_lengths)}H", *row_lengths))
+                row_lengths.clear()
+                _copy_file_span(planes_tmp, out_fh, 0, planes_len)
+        finally:
+            for arr in work_memmaps:
+                _close_work_array(arr)
+            work_memmaps.clear()
+            gc.collect()
+    return output_path
+
+
+def build_multichannel_spot_psd(
+    *,
+    canvas_width: int,
+    canvas_height: int,
+    plates: Sequence[PsdLayerSpec],
+    dpi_x: float | None = None,
+    dpi_y: float | None = None,
+    spot_solidity: int = 85,
+    spot_channel_mode: SpotChannelMode = "multichannel",
+) -> bytes:
+    """
+    Serialize aligned separation masks into an 8-bit Spot-Channel PSD (`8BPS`) binary.
+
+    Backward-compatible bytes wrapper over `build_multichannel_spot_psd_to_file`.
+    """
+    fd, raw_path = tempfile.mkstemp(prefix="ts_mc_psd_", suffix=".psd")
+    os.close(fd)
+    tmp_path = Path(raw_path)
+    try:
+        build_multichannel_spot_psd_to_file(
+            output_path=tmp_path,
+            canvas_width=canvas_width,
+            canvas_height=canvas_height,
+            plates=plates,
+            dpi_x=dpi_x,
+            dpi_y=dpi_y,
+            spot_solidity=spot_solidity,
+            spot_channel_mode=spot_channel_mode,
         )
-        # Convert Porter-Duff Normal-Over layer alpha into knocked-out net spot ink coverage
-        # so Photoshop ColorMode=7 Spot Channels do not over-ink occluded underbase plates
-        # (disjoint plates keep remain == 1.0 bit-for-bit; 0 = 100% solid ink, 255 = paper).
-        if not exact_screens and has_occlusion and remain is not None:
-            mask_f = mask_u8.astype(np.float32) / np.float32(255.0)
-            eff_u8 = np.clip(np.rint(mask_f * remain * np.float32(255.0)), 0, 255).astype(np.uint8)
-        else:
-            mask_f = None
-            eff_u8 = mask_u8
-        ink_density = (255 - eff_u8).astype(np.uint8)
-        if plate.is_visible and np.any(mask_u8 > 0):
-            if remain is None:
-                remain = np.ones((canvas_height, canvas_width), dtype=np.float32)
-            cur_f = (
-                mask_f if mask_f is not None else (mask_u8.astype(np.float32) / np.float32(255.0))
-            )
-            remain *= np.float32(1.0) - cur_f
-            has_occlusion = True
-        del mask_u8, eff_u8, mask_f
-        _encode_packbits_plane_rows(ink_density, row_lengths, encoded_rows)
-        del ink_density
-    del remain
-
-    color_mode = (
-        PSD_COLOR_MODE_MULTICHANNEL if spot_channel_mode == "multichannel" else PSD_COLOR_MODE_RGB
-    )
-    extra_resources = _build_spot_channel_resources(ordered, spot_solidity=spot_solidity)
-
-    final_buf = io.BytesIO()
-    final_buf.write(
-        struct.pack(
-            ">4sH6sHIIHH",
-            PSD_SIGNATURE,
-            PSD_VERSION,
-            b"\x00" * 6,
-            total_channels,
-            canvas_height,
-            canvas_width,
-            8,
-            color_mode,
-        )
-    )
-    final_buf.write(struct.pack(">I", 0))  # Color Mode Data length
-    final_buf.write(_build_image_resources(dpi_x, dpi_y, extra_blocks=extra_resources))
-    final_buf.write(struct.pack(">I", 0))  # Layer and Mask Info length = 0 (layerless spot PSD)
-    final_buf.write(struct.pack(">H", 1))  # Compression = PackBits RLE
-    final_buf.write(struct.pack(f">{len(row_lengths)}H", *row_lengths))
-    for enc_row in encoded_rows:
-        final_buf.write(enc_row)
-
-    return final_buf.getvalue()
+        return tmp_path.read_bytes()
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _parse_pascal_alpha_names(blob: bytes) -> list[str]:

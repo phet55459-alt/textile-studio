@@ -41,7 +41,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         report = assert_deployment_settings_valid(settings)
         for warning in report.warnings:
             logger.warning("Deployment configuration notice: %s", warning)
-        if settings.app_env != "test" and settings.database_url and settings.database_url.strip():
+        if (
+            settings.task_execution_mode == "in_process"
+            and settings.app_env != "test"
+            and settings.database_url
+            and settings.database_url.strip()
+        ):
             try:
                 engine = get_cached_engine(settings.database_url.strip())
                 session_factory = build_session_factory(engine)

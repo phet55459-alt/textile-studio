@@ -153,6 +153,26 @@ class ExportDownloadLinkRead(BaseModel):
     expires_in_seconds: int
 
 
+class ExportSizeEstimateRead(BaseModel):
+    """Pre-export calculated geometry, RAM budget, and format safety check."""
+
+    output_dpi: float | None = None
+    native_resolution: bool = False
+    source_dpi_override: float | None = None
+    output_width: int
+    output_height: int
+    output_dpi_x: float
+    output_dpi_y: float
+    megapixels: float
+    estimated_peak_ram_mb: int
+    estimated_file_bytes: int
+    fits_psd_v1: bool
+    allowed: bool
+    error_code: str | None = None
+    blocking_reason: str | None = None
+    recommendation: str | None = None
+
+
 class ExportResolutionInputsRead(BaseModel):
     """
     What decides an export's pixel size, so the UI can show the output size, print size and
@@ -169,7 +189,21 @@ class ExportResolutionInputsRead(BaseModel):
     embedded_dpi_y: float | None = None
     assumed_source_dpi: float
     max_output_megapixels: float
+    max_output_bytes: int = 2_000_000_000
+    worker_memory_mb: int = 1024
+    psd_max_dimension_px: int = 30_000
+    export_enable_psb: bool = False
     default_output_dpi: float
+
+
+class ExportSizePreviewRead(BaseModel):
+    """Calculated output dimensions and memory guards for Original / 300 / 600 / 1200 dpi."""
+
+    revision_id: uuid.UUID
+    plate_count: int
+    export_format: ExportFormat
+    source_dpi_override: float | None = None
+    estimates: list[ExportSizeEstimateRead] = Field(default_factory=list)
 
 
 class JobExportStateRead(BaseModel):

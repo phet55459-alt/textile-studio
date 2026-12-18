@@ -109,11 +109,17 @@ class Settings(BaseSettings):
     # Production resolution of exported screens (dpi at the artwork's print size).
     export_default_output_dpi: float = Field(default=300.0, ge=72.0, le=2540.0)
     export_max_output_megapixels: float = Field(default=200.0, ge=1.0, le=2000.0)
+    export_max_output_bytes: int = Field(default=2_000_000_000, ge=1_000_000, le=10_000_000_000)
+    export_worker_memory_mb: int = Field(default=1024, ge=256, le=65536)
+    export_enable_psb: bool = False
     enable_psd_export: bool = True
     enable_psd_multichannel_export: bool = True
     export_download_ttl_seconds: int = Field(default=300, ge=30, le=3600)
 
-    # Background task stall recovery ceiling (Phase 14 reliability)
+    # Background task execution & stall recovery (in_process for dev/tests, worker for prod)
+    task_execution_mode: Literal["in_process", "worker"] = "in_process"
+    worker_poll_interval_seconds: float = Field(default=1.0, ge=0.1, le=30.0)
+    worker_heartbeat_interval_seconds: float = Field(default=15.0, ge=2.0, le=120.0)
     stale_task_timeout_seconds: int = Field(default=1800, ge=1, le=86400)
     # Exports write a progress heartbeat every few seconds while they run: one silent for
     # this long was lost (e.g. the server restarted) and is failed so it can be redone.

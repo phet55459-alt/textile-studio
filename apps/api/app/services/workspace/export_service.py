@@ -2,10 +2,13 @@
 
 import hashlib
 import logging
+import os
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -14,12 +17,21 @@ from engines.separation import SeparationEngineError, SpotChannelMode
 from engines.separation.exporter import (
     EXPORT_ENGINE_NAME,
     EXPORT_ENGINE_VERSION,
+    ExportEstimate,
     ExportPlateInput,
     RevisionExportRequestData,
     build_validated_revision_export,
+    estimate_export_requirements,
     get_export_format_capabilities,
 )
-from engines.separation.resolution import ASSUMED_SOURCE_DPI, working_scale
+from engines.separation.psd_exporter import PSD_MAX_DIMENSION_PX
+from engines.separation.resolution import (
+    ASSUMED_SOURCE_DPI,
+    ResolutionPlan,
+    ResolutionPlanError,
+    plan_output_resolution,
+    working_scale,
+)
 from engines.separation.rotary import TiffCompression, TiffPolarity
 from engines.separation.spot_separation import (
     detect_chroma_subsampling,
@@ -53,6 +65,7 @@ from app.core.errors import (
     ForbiddenError,
     NotFoundError,
     UnauthorizedError,
+    UnprocessableEntityError,
 )
 from app.core.monitoring import report_worker_exception, trim_process_memory
 from app.core.security import create_signed_download_token, verify_signed_download_token
@@ -69,6 +82,8 @@ from app.schemas.quality import (
     ExportFormatCapabilityRead,
     ExportRead,
     ExportResolutionInputsRead,
+    ExportSizeEstimateRead,
+    ExportSizePreviewRead,
     JobExportStateRead,
 )
 from app.services.audit import record_audit_event
@@ -507,8 +522,234 @@ def _resolution_inputs(
         max_output_megapixels=(
             settings.export_max_output_megapixels if settings is not None else 200.0
         ),
+        max_output_bytes=(
+            settings.export_max_output_bytes if settings is not None else 2_000_000_000
+        ),
+        worker_memory_mb=(
+            settings.export_worker_memory_mb if settings is not None else 1024
+        ),
+        psd_max_dimension_px=PSD_MAX_DIMENSION_PX,
+        export_enable_psb=(settings.export_enable_psb if settings is not None else False),
         default_output_dpi=(settings.export_default_output_dpi if settings is not None else 300.0),
     )
+
+
+def _plan_and_estimate_export(
+    *,
+    revision: Revision,
+    sep_set: SeparationSet,
+    settings: Settings,
+    export_format: str,
+    include_psd_layered: bool,
+    include_psd_multichannel: bool,
+    include_tiff_screens: bool,
+    include_png_plates: bool,
+    output_dpi: float | None,
+    source_dpi_override: float | None,
+) -> ExportEstimate:
+    """Compute exact output geometry and pre-enqueue memory/format safety check."""
+    src = revision.source_asset
+    scale = float(
+        working_scale(
+            sep_set.canvas_width,
+            sep_set.canvas_height,
+            src.width if src is not None else None,
+            src.height if src is not None else None,
+        )
+        or 1
+    )
+    embedded_x = src.embedded_dpi_x if src is not None else None
+    embedded_y = src.embedded_dpi_y if src is not None else None
+    if output_dpi is None:
+        base_dpi_x = float(source_dpi_override or embedded_x or ASSUMED_SOURCE_DPI) * (
+            1.0 if source_dpi_override else scale
+        )
+        base_dpi_y = float(source_dpi_override or embedded_y or ASSUMED_SOURCE_DPI) * (
+            1.0 if source_dpi_override else scale
+        )
+        plan = ResolutionPlan(
+            source_width=sep_set.canvas_width,
+            source_height=sep_set.canvas_height,
+            source_dpi_x=base_dpi_x,
+            source_dpi_y=base_dpi_y,
+            source_dpi_origin=(
+                "override"
+                if source_dpi_override
+                else ("embedded" if embedded_x or embedded_y else "assumed")
+            ),
+            target_dpi=base_dpi_x,
+            output_width=sep_set.canvas_width,
+            output_height=sep_set.canvas_height,
+            output_dpi_x=base_dpi_x,
+            output_dpi_y=base_dpi_y,
+        )
+    else:
+        try:
+            plan = plan_output_resolution(
+                sep_set.canvas_width,
+                sep_set.canvas_height,
+                target_dpi=float(output_dpi),
+                embedded_dpi_x=embedded_x,
+                embedded_dpi_y=embedded_y,
+                source_dpi_override=source_dpi_override,
+                # Check raw target size before megapixel cap so estimate gives exact dimensions.
+                max_output_megapixels=max(settings.export_max_output_megapixels, 100_000.0),
+                source_pixel_scale=scale,
+            )
+        except ResolutionPlanError as exc:
+            raise UnprocessableEntityError(
+                code=exc.code,
+                message=exc.message,
+            ) from exc
+    return estimate_export_requirements(
+        plan,
+        plate_count=max(1, len(sep_set.plates)),
+        export_format=export_format,
+        include_psd_layered=include_psd_layered,
+        include_psd_multichannel=include_psd_multichannel,
+        include_tiff_screens=include_tiff_screens,
+        include_png_plates=include_png_plates,
+        max_output_megapixels=settings.export_max_output_megapixels,
+        max_output_bytes=settings.export_max_output_bytes,
+        worker_memory_mb=settings.export_worker_memory_mb,
+        enable_psb=settings.export_enable_psb,
+    )
+
+
+def get_export_size_preview(
+    db: Session,
+    *,
+    tenant: TenantContext,
+    settings: Settings,
+    job_id: uuid.UUID,
+    revision_id: uuid.UUID,
+    export_format: ExportFormat = ExportFormat.PSD_LAYERED,
+    source_dpi_override: float | None = None,
+    include_psd_layered: bool = False,
+    include_psd_multichannel: bool = False,
+    include_tiff_screens: bool = False,
+    include_png_plates: bool = False,
+) -> ExportSizePreviewRead:
+    """Return exact calculated dimensions and limits for Original, 300, 600, and 1200 dpi."""
+    job = _get_scoped_job(db, organization_id=tenant.organization.id, job_id=job_id)
+    revision = _get_scoped_revision(
+        db, organization_id=tenant.organization.id, job_id=job.id, revision_id=revision_id
+    )
+    sep_set = max(revision.separation_sets, key=lambda s: s.created_at, default=None)
+    if sep_set is None or sep_set.canvas_width <= 0 or sep_set.canvas_height <= 0:
+        raise BadRequestError(
+            code="REVISION_MISSING_SEPARATIONS",
+            message="Revision has no generated separation plates to size.",
+        )
+    estimates: list[ExportSizeEstimateRead] = []
+    for candidate_dpi in (None, 300.0, 600.0, 1200.0):
+        est = _plan_and_estimate_export(
+            revision=revision,
+            sep_set=sep_set,
+            settings=settings,
+            export_format=export_format.value,
+            include_psd_layered=include_psd_layered,
+            include_psd_multichannel=include_psd_multichannel,
+            include_tiff_screens=include_tiff_screens,
+            include_png_plates=include_png_plates,
+            output_dpi=candidate_dpi,
+            source_dpi_override=source_dpi_override,
+        )
+        estimates.append(
+            ExportSizeEstimateRead(
+                output_dpi=candidate_dpi,
+                native_resolution=(candidate_dpi is None),
+                source_dpi_override=source_dpi_override,
+                output_width=est.output_width,
+                output_height=est.output_height,
+                output_dpi_x=est.output_dpi_x,
+                output_dpi_y=est.output_dpi_y,
+                megapixels=est.megapixels,
+                estimated_peak_ram_mb=est.estimated_peak_ram_mb,
+                estimated_file_bytes=est.estimated_file_bytes,
+                fits_psd_v1=est.fits_psd_v1,
+                allowed=est.allowed,
+                error_code=est.error_code,
+                blocking_reason=est.blocking_reason,
+                recommendation=est.recommendation,
+            )
+        )
+    return ExportSizePreviewRead(
+        revision_id=revision.id,
+        plate_count=len(sep_set.plates),
+        export_format=export_format,
+        source_dpi_override=source_dpi_override,
+        estimates=estimates,
+    )
+
+
+def _store_export_asset_from_bytes_streaming(
+    db: Session,
+    *,
+    storage: PrivateStorageBackend,
+    created_keys: list[str],
+    organization_id: uuid.UUID,
+    job_id: uuid.UUID,
+    user_id: uuid.UUID | None,
+    asset_type: AssetType,
+    filename: str,
+    mime_type: str,
+    payload_bytes: bytes,
+) -> ArtworkAsset:
+    """Persist large exports via disk temp file + chunked commit so upload never duplicates RAM."""
+    if len(payload_bytes) <= 8 * 1024 * 1024:
+        return _store_export_asset(
+            db,
+            storage=storage,
+            created_keys=created_keys,
+            organization_id=organization_id,
+            job_id=job_id,
+            user_id=user_id,
+            asset_type=asset_type,
+            filename=filename,
+            mime_type=mime_type,
+            payload_bytes=payload_bytes,
+        )
+    asset_id = uuid.uuid4()
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "bin"
+    key = build_private_storage_key(
+        organization_id=organization_id,
+        job_id=job_id,
+        folder="derived",
+        asset_uuid=asset_id,
+        extension=ext,
+    )
+    fd, raw_name = tempfile.mkstemp(prefix="ts_exp_", suffix=f".{ext}")
+    tmp_path = Path(raw_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload_bytes)
+        with tmp_path.open("rb") as fh:
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        byte_size = tmp_path.stat().st_size
+        storage.commit_temp_file(tmp_path, key)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    created_keys.append(key)
+    asset = ArtworkAsset(
+        id=asset_id,
+        organization_id=organization_id,
+        job_id=job_id,
+        asset_type=asset_type,
+        storage_backend=storage.backend_type,
+        storage_key=key,
+        original_filename=filename[:255],
+        mime_type=mime_type,
+        file_size_bytes=byte_size,
+        checksum_sha256=digest,
+        is_immutable=True,
+        preview_status=PreviewStatus.NOT_APPLICABLE,
+        is_active=True,
+        created_by_id=user_id,
+    )
+    db.add(asset)
+    db.flush()
+    return asset
 
 
 def _store_export_asset(
@@ -814,7 +1055,7 @@ def execute_export_run(
             run.progress_stage = "storing_private_deliverables"
             db.commit()
 
-            pkg_asset = _store_export_asset(
+            pkg_asset = _store_export_asset_from_bytes_streaming(
                 db,
                 storage=storage,
                 created_keys=created_keys,
@@ -1106,6 +1347,39 @@ def create_revision_export(
         "include_zip_bundle": payload.include_zip_bundle,
         "retry_count": 0,
     }
+
+    # Pre-enqueue safety guard: fail cleanly with HTTP 422 before creating a DB job if the
+    # requested DPI/format violates classic PSD limits (30,000 px / 2 GB) or worker RAM budget.
+    resolved_dpi = _coerce_dpi(export_settings["output_dpi"])
+    estimate = _plan_and_estimate_export(
+        revision=revision,
+        sep_set=sep_set,
+        settings=settings,
+        export_format=payload.export_format.value,
+        include_psd_layered=payload.include_psd_layered,
+        include_psd_multichannel=payload.include_psd_multichannel,
+        include_tiff_screens=payload.include_tiff_screens,
+        include_png_plates=payload.include_png_plates,
+        output_dpi=resolved_dpi,
+        source_dpi_override=payload.source_dpi_override,
+    )
+    if not estimate.allowed:
+        msg = estimate.blocking_reason or "Requested export exceeds safe server limits."
+        if estimate.recommendation:
+            msg = f"{msg} {estimate.recommendation}"
+        raise UnprocessableEntityError(
+            code=estimate.error_code or "EXPORT_LIMIT_EXCEEDED",
+            message=msg,
+            details={
+                "output_width": estimate.output_width,
+                "output_height": estimate.output_height,
+                "megapixels": estimate.megapixels,
+                "estimated_peak_ram_mb": estimate.estimated_peak_ram_mb,
+                "estimated_file_bytes": estimate.estimated_file_bytes,
+                "fits_psd_v1": estimate.fits_psd_v1,
+                "recommendation": estimate.recommendation,
+            },
+        )
 
     # The same file already being made (a double click, or a second tab): hand back that
     # export instead of rendering it twice. Lost runs are failed first, so they never block.

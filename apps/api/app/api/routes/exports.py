@@ -15,13 +15,14 @@ from app.api.dependencies.auth import (
 )
 from app.api.responses import attachment_disposition
 from app.core.config import Settings, get_settings
-from app.core.enums import PermissionCode
+from app.core.enums import ExportFormat, PermissionCode
 from app.core.rate_limit import rate_limit
 from app.db.session import get_db
 from app.schemas.quality import (
     ExportCreate,
     ExportDownloadLinkRead,
     ExportRead,
+    ExportSizePreviewRead,
     JobExportStateRead,
     PreflightReportRead,
     PreflightRunRequest,
@@ -31,6 +32,7 @@ from app.services.tasks.dispatcher import TaskDispatcher, get_task_dispatcher
 from app.services.workspace.export_service import (
     create_revision_export,
     get_export_detail,
+    get_export_size_preview,
     get_job_export_state,
     issue_export_download_link,
     resolve_authorized_export_download,
@@ -114,6 +116,39 @@ def read_job_export_state(
 ) -> JobExportStateRead:
     """Return job revisions, latest preflight report, enabled export options, and export list."""
     return get_job_export_state(db, tenant=tenant, job_id=job_id, settings=settings)
+
+
+@router.get(
+    "/organizations/{organization_id}/jobs/{job_id}/exports/size-preview",
+    response_model=ExportSizePreviewRead,
+)
+def read_job_export_size_preview(
+    job_id: uuid.UUID,
+    revision_id: Annotated[uuid.UUID, Query()],
+    tenant: Annotated[TenantContext, Depends(require_permission(PermissionCode.ARTWORK_VIEW))],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    export_format: Annotated[ExportFormat, Query()] = ExportFormat.PSD_LAYERED,
+    source_dpi_override: Annotated[float | None, Query(ge=10.0, le=2540.0)] = None,
+    include_psd_layered: Annotated[bool, Query()] = False,
+    include_psd_multichannel: Annotated[bool, Query()] = False,
+    include_tiff_screens: Annotated[bool, Query()] = False,
+    include_png_plates: Annotated[bool, Query()] = False,
+) -> ExportSizePreviewRead:
+    """Return calculated pixel dimensions and memory/format limits for Original/300/600/1200 dpi."""
+    return get_export_size_preview(
+        db,
+        tenant=tenant,
+        settings=settings,
+        job_id=job_id,
+        revision_id=revision_id,
+        export_format=export_format,
+        source_dpi_override=source_dpi_override,
+        include_psd_layered=include_psd_layered,
+        include_psd_multichannel=include_psd_multichannel,
+        include_tiff_screens=include_tiff_screens,
+        include_png_plates=include_png_plates,
+    )
 
 
 @router.post(

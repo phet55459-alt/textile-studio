@@ -25,6 +25,7 @@ import {
   classifyPollingError,
   createExportDownloadLink,
   createRevisionExport,
+  getExportSizePreview,
   getJobExportState,
   resolveApiUrl,
   retryExport,
@@ -34,6 +35,7 @@ import type {
   ExportDownloadLinkItem,
   ExportFormat,
   ExportRecordItem,
+  ExportSizePreview,
   JobDetail,
   JobExportState,
   PreflightReportItem,
@@ -146,6 +148,7 @@ export function ExportPanel({
   const [retryingExportId, setRetryingExportId] = useState<string | null>(null);
   const [downloadingExportId, setDownloadingExportId] = useState<string | null>(null);
   const [issuedLinks, setIssuedLinks] = useState<Record<string, ExportDownloadLinkItem>>({});
+  const [sizePreview, setSizePreview] = useState<ExportSizePreview | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const loadExportState = useCallback(async () => {
@@ -177,6 +180,57 @@ export function ExportPanel({
   useEffect(() => {
     void loadExportState();
   }, [loadExportState, syncVersion, job.current_revision_id]);
+
+  useEffect(() => {
+    if (!canView || !selectedRevisionId) {
+      setSizePreview(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const preview = await getExportSizePreview(organizationId, job.id, {
+          revision_id: selectedRevisionId,
+          export_format: exportFormat,
+          source_dpi_override: sourceDpi === "auto" ? null : Number.parseInt(sourceDpi, 10),
+          include_psd_layered: includePsdLayered || exportFormat === "psd_layered",
+          include_psd_multichannel: includePsdMultichannel || exportFormat === "psd_multichannel",
+          include_tiff_screens: includeTiffScreens || exportFormat === "tiff_plates",
+          include_png_plates: includePngPlates,
+        });
+        if (!cancelled) {
+          setSizePreview(preview && Array.isArray(preview.estimates) ? preview : null);
+        }
+      } catch {
+        if (!cancelled) {
+          setSizePreview(null);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    canView,
+    exportFormat,
+    includePngPlates,
+    includePsdLayered,
+    includePsdMultichannel,
+    includeTiffScreens,
+    job.id,
+    organizationId,
+    selectedRevisionId,
+    sourceDpi,
+  ]);
+
+  const selectedSizeEstimate = useMemo(() => {
+    if (!sizePreview || !Array.isArray(sizePreview.estimates)) return null;
+    if (outputDpi === "native") {
+      return sizePreview.estimates.find((e) => e.native_resolution) ?? null;
+    }
+    const numeric = Number.parseInt(outputDpi, 10);
+    return sizePreview.estimates.find((e) => e.output_dpi === numeric) ?? null;
+  }, [outputDpi, sizePreview]);
 
   const activeExportBusy = Boolean(
     exportState?.exports.some((item) => item.status === "queued" || item.status === "running")
@@ -974,6 +1028,30 @@ export function ExportPanel({
                   disabled={!canCreateExport || outputDpi === "native"}
                   hint="Sets the print size. Override when the file was saved with a wrong or missing resolution."
                 />
+                {selectedSizeEstimate && (
+                  <div
+                    className={`rounded border px-3 py-2 text-xs md:col-span-2 ${
+                      selectedSizeEstimate.allowed
+                        ? "border-border-subtle bg-surface text-secondary"
+                        : "border-red-500/40 bg-red-500/10 text-red-200"
+                    }`}
+                  >
+                    <p className="font-medium text-primary">
+                      Estimated output:{" "}
+                      {selectedSizeEstimate.output_width.toLocaleString()} ×{" "}
+                      {selectedSizeEstimate.output_height.toLocaleString()} px (
+                      {selectedSizeEstimate.megapixels.toFixed(1)} MP) · ~
+                      {formatByteSize(selectedSizeEstimate.estimated_file_bytes)} · est. RAM ~
+                      {selectedSizeEstimate.estimated_peak_ram_mb} MB
+                    </p>
+                    {!selectedSizeEstimate.allowed && selectedSizeEstimate.blocking_reason && (
+                      <p className="mt-1">
+                        {selectedSizeEstimate.blocking_reason}{" "}
+                        {selectedSizeEstimate.recommendation ?? ""}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Rotary production: trapping applies to every production deliverable */}

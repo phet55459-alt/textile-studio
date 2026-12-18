@@ -119,6 +119,18 @@ class PayloadTooLargeError(AppError):
         super().__init__(status_code=413, code=code, message=message, details=details)
 
 
+class UnprocessableEntityError(AppError):
+    """422 Unprocessable Entity domain error (e.g. export exceeds safe format/RAM limits)."""
+
+    def __init__(
+        self,
+        message: str = "Request cannot be processed with the selected settings.",
+        code: str = "UNPROCESSABLE_ENTITY",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(status_code=422, code=code, message=message, details=details)
+
+
 class RateLimitError(AppError):
     """429 Too Many Requests application error."""
 

@@ -9,13 +9,18 @@ deliverables only, so the knock-out separation stays editable.
 
 from __future__ import annotations
 
+import gc
 import io
+import os
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
 import cv2
 import numpy as np
+import pyvips  # type: ignore[import-untyped]
 from numpy.typing import NDArray
 from PIL import Image
 
@@ -38,6 +43,78 @@ _PIL_TIFF_COMPRESSION: dict[str, str | None] = {
     "lzw": "tiff_lzw",
     "none": None,
 }
+_VIPS_TIFF_COMPRESSION: dict[str, str] = {
+    "group4": "ccittfax4",
+    "lzw": "lzw",
+    "none": "none",
+}
+
+
+def encode_1bit_tiff_to_file(
+    mask_u8: NDArray[np.uint8] | np.memmap[Any, np.dtype[np.uint8]],
+    out_path: Path,
+    *,
+    dpi_x: float | None,
+    dpi_y: float | None,
+    compression: TiffCompression = "group4",
+    polarity: TiffPolarity = "ink_black",
+    threshold: int = 128,
+    bigtiff: bool | None = None,
+) -> Path:
+    """
+    Stream a 1-bit rotary engraving TIFF directly to disk via libvips (supports BigTIFF).
+
+    Uses strip-wise binarization into a temporary raw buffer when the canvas exceeds 16 MP so
+    600 / 1200 dpi screens remain well under 250 MB working RAM.
+    """
+    arr = np.asarray(mask_u8) if mask_u8.size <= 16_000_000 else mask_u8
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    use_bigtiff = (w * h > 200_000_000) if bigtiff is None else bool(bigtiff)
+    save_kwargs: dict[str, object] = {
+        "compression": _VIPS_TIFF_COMPRESSION[compression],
+        "bitdepth": 1,
+        "bigtiff": use_bigtiff,
+    }
+    if dpi_x is not None and dpi_y is not None and dpi_x > 0 and dpi_y > 0:
+        save_kwargs["resunit"] = "inch"
+        save_kwargs["xres"] = float(dpi_x) / 25.4
+        save_kwargs["yres"] = float(dpi_y) / 25.4
+
+    if h * w <= 16_000_000:
+        ink = arr >= threshold
+        paper_white = (~ink if polarity == "ink_black" else ink).astype(np.uint8) * np.uint8(255)
+        contig = np.ascontiguousarray(paper_white)
+        vimg = pyvips.Image.new_from_memory(contig.data, w, h, 1, "uchar")
+        vimg.tiffsave(str(out_path), **save_kwargs)
+        del vimg, contig, paper_white, ink
+        return out_path
+
+    fd, raw_name = tempfile.mkstemp(prefix="ts_tif1_", suffix=".raw")
+    os.close(fd)
+    raw_path = Path(raw_name)
+    try:
+        strip_h = max(64, min(512, 4_000_000 // max(1, w)))
+        with raw_path.open("wb") as fh:
+            for y0 in range(0, h, strip_h):
+                y1 = min(h, y0 + strip_h)
+                ink = arr[y0:y1] >= threshold
+                bw = (~ink if polarity == "ink_black" else ink).astype(np.uint8) * np.uint8(255)
+                fh.write(bw.tobytes())
+        prev_cache = pyvips.cache_get_max()
+        pyvips.cache_set_max(0)
+        try:
+            vimg = pyvips.Image.rawload(str(raw_path), w, h, 1, access="sequential")
+            try:
+                vimg.tiffsave(str(out_path), **save_kwargs)
+            finally:
+                vimg.invalidate()
+                del vimg
+                gc.collect()
+        finally:
+            pyvips.cache_set_max(prev_cache)
+        return out_path
+    finally:
+        raw_path.unlink(missing_ok=True)
 
 
 def _lightness(rgb: tuple[int, int, int]) -> float:

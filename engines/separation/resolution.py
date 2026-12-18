@@ -27,7 +27,10 @@ interpolation of the screens gains only ~1 point. Every source pixel keeps its s
 from __future__ import annotations
 
 import math
+import os
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -350,25 +353,17 @@ def _soft_indicators(
     return ind
 
 
-def upscale_label_map(
-    labels: NDArray[np.integer[Any]],
+def _upscale_label_map_into(
+    lbl_all: NDArray[np.integer[Any]],
+    out: NDArray[np.int16],
     out_width: int,
     out_height: int,
     *,
     guide_rgb: NDArray[np.uint8] | None = None,
     ink_rgbs: list[tuple[int, int, int]] | NDArray[np.uint8] | None = None,
-) -> NDArray[np.int16]:
-    """
-    Resample a screen label map (-1 = unprinted) to `out_width` x `out_height`.
-
-    With `guide_rgb` (the source artwork, same size as `labels`) and the screen colours,
-    edges are placed from the artwork's anti-aliasing; without them the screens are
-    interpolated smoothly. Works in output tiles so memory stays bounded.
-    """
-    lbl_all = np.asarray(labels)
+) -> None:
+    """Populate `out` (in-memory ndarray or disk-backed np.memmap) tile-by-tile."""
     h, w = lbl_all.shape[:2]
-    if out_width == w and out_height == h:
-        return lbl_all.astype(np.int16, copy=True)
     use_guide = (
         guide_rgb is not None
         and ink_rgbs is not None
@@ -384,7 +379,6 @@ def upscale_label_map(
     sy = out_height / float(h)
     hairline = _hairline_pixels(lbl_all)
     k3 = np.ones((3, 3), np.uint8)
-    out = np.full((out_height, out_width), -1, dtype=np.int16)
     for oy0 in range(0, out_height, _OUT_TILE):
         oy1 = min(out_height, oy0 + _OUT_TILE)
         ys = (np.arange(oy0, oy1, dtype=np.float64) + 0.5) / sy - 0.5
@@ -438,7 +432,69 @@ def upscale_label_map(
     _preserve_topology(lbl_all, out, sx, sy, pin=hairline)
     del hairline
     _clean_fragments(lbl_all, out, sx, sy)
+
+
+def upscale_label_map(
+    labels: NDArray[np.integer[Any]],
+    out_width: int,
+    out_height: int,
+    *,
+    guide_rgb: NDArray[np.uint8] | None = None,
+    ink_rgbs: list[tuple[int, int, int]] | NDArray[np.uint8] | None = None,
+) -> NDArray[np.int16]:
+    """
+    Resample a screen label map (-1 = unprinted) to `out_width` x `out_height`.
+
+    With `guide_rgb` (the source artwork, same size as `labels`) and the screen colours,
+    edges are placed from the artwork's anti-aliasing; without them the screens are
+    interpolated smoothly. Works in output tiles so memory stays bounded.
+    """
+    lbl_all = np.asarray(labels)
+    h, w = lbl_all.shape[:2]
+    if out_width == w and out_height == h:
+        return lbl_all.astype(np.int16, copy=True)
+    out = np.full((out_height, out_width), -1, dtype=np.int16)
+    _upscale_label_map_into(
+        lbl_all, out, out_width, out_height, guide_rgb=guide_rgb, ink_rgbs=ink_rgbs
+    )
     return out
+
+
+def upscale_label_map_to_memmap(
+    labels: NDArray[np.integer[Any]],
+    out_width: int,
+    out_height: int,
+    *,
+    guide_rgb: NDArray[np.uint8] | None = None,
+    ink_rgbs: list[tuple[int, int, int]] | NDArray[np.uint8] | None = None,
+    tmp_dir: Path | None = None,
+) -> tuple[np.memmap[Any, np.dtype[np.int16]], Path]:
+    """
+    Disk-backed variant of `upscale_label_map` for multi-megapixel 300/600/1200 dpi exports.
+
+    Caller must close/delete the returned memmap and unlink `tmp_path` in a `finally:` block.
+    """
+    fd, raw_path = tempfile.mkstemp(prefix="ts_lbl_", suffix=".bin", dir=tmp_dir)
+    os.close(fd)
+    tmp_path = Path(raw_path)
+    mm: np.memmap[Any, np.dtype[np.int16]] | None = None
+    try:
+        mm = np.memmap(tmp_path, dtype=np.int16, mode="w+", shape=(out_height, out_width))
+        lbl_all = np.asarray(labels)
+        h, w = lbl_all.shape[:2]
+        if out_width == w and out_height == h:
+            mm[:] = lbl_all.astype(np.int16, copy=False)
+        else:
+            mm[:] = -1
+            _upscale_label_map_into(
+                lbl_all, mm, out_width, out_height, guide_rgb=guide_rgb, ink_rgbs=ink_rgbs
+            )
+        mm.flush()
+        return mm, tmp_path
+    except BaseException:
+        del mm
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _hairline_pixels(labels: NDArray[np.integer[Any]]) -> NDArray[np.bool_]:
